@@ -1,15 +1,18 @@
 # xplane
 
-**xplane** is a lightweight, zero-dependency Go Cross-Plane Orchestrator bridging an asynchronous LLM inference gateway (sitting in front of `llm-d-router` / `llm-d-async`) and an asynchronous tool execution plane (`tool_executor` / Agent Substrate).
+**xplane** is a lightweight, zero-dependency Go Cross-Plane Orchestrator supporting both **Topology 2** (external harness bridging an async inference gateway and async `tool_executor`) and **Topology 1** (in-actor always-on harness fronting `vLLM` / `llm-d-router` directly with idempotent `X-Agent-Call-Id` replay, `kubectl ate` / `ateapi` actor control, and `SessionControlAPI` KV tiering) from one unified codebase.
 
-Agentic workloads alternate between two expensive, mutually blocking resource planes: GPU HBM holding KV cache during tool runs, and sandbox actor compute sitting idle during long LLM queue and prefill waits. **xplane** coordinates both planes using in-band HTTP `202 Accepted` telemetry, authenticated Frame-1 tool pre-warming, and a faithful Sync-to-Async compatibility bridge for OpenAI-compatible harnesses.
+Agentic workloads alternate between two expensive, mutually blocking resource planes: GPU HBM holding KV cache during tool runs, and sandbox actor compute sitting idle during long LLM queue and prefill waits. **xplane** coordinates both planes through three pluggable backend interfaces (`InferencePlane`, `ActorPlane`, `KVPlane`) sharing 100% of `pkg/protocol` and `pkg/policy`.
 
 ## Why xplane
 
-- **Reclaims idle compute and GPU HBM without coupling planes**: Suspends `tool-executor` actors during long LLM waits (`O1`), overlaps actor restore with LLM decode tails (`O2`), skips actor pre-warming when Frame-1 marks a tool stateless (`O3`), offloads KV cache during long tool executions (`O4`), sweeps idle sessions (`O5`), and prefetches KV cache on reopen (`O6`).
-- **Faithful Sync-to-Async bridge**: Forwards client `/v1/chat/completions` and `/v1/responses` payloads verbatim, relays upstream `ResultMessage` bodies and status codes verbatim, and wraps completed responses in OpenAI SSE framing when `stream: true` is set (buffered until completion; true token-by-token streaming requires a dedicated SSE proxy).
+- **One codebase for Topology 2 and Topology 1**:
+  - **Topology 2 (default)**: `--infer-mode=async-gateway`, `--actor-backend=tool-executor`, `--kv-backend=kv-api`. Coordinates async inference gateways (`llm-d-async` / `llm-d-router`) and `tool_executor` using HTTP `202` headers, Frame-1 pre-warming (`O2`), and Sync-to-Async buffered SSE bridging.
+  - **Topology 1 (in-actor always-on)**: `--infer-mode=direct-sync`, `--actor-backend=kubectl-ate` (or `ateapi-http`), `--kv-backend=session-control`, `--in-actor-replay=true`. Detaches long LLM calls from the actor socket, suspends the actor mid-LLM wait, replays settled responses via bounded `X-Agent-Call-Id` storage with zero duplicate inference, supports `open-loop-timer` and `demand-wake` prewarm strategies, and triggers Plane B KV offload directly from LLM response headers or `--router-plugin-url`.
+- **Reclaims idle compute and GPU HBM without coupling planes**: Suspends actors during long LLM waits (`O1`), overlaps actor restore via Frame-1 (`O2`), `open-loop-timer`, or `demand-wake`, skips actor pre-warming when Frame-1 marks a tool stateless (`O3`), offloads KV cache during long tool executions (`O4`), sweeps idle sessions (`O5`), and prefetches KV cache on reopen (`O6`).
+- **Live admin controls and real-time SSE decision feed**: Toggle `O1`-`O6`, `--in-actor-replay`, prewarm modes, and thresholds atomically at runtime via `GET`/`POST /v1alpha/config` and stream cross-plane decisions over `GET /v1alpha/events` (`text/event-stream`) with non-blocking slow-subscriber protection.
 - **Advisory and fail-open by design**: Independent generation-guarded circuit breakers isolate control-plane `5xx` and transport failures so live data-plane traffic never stalls.
-- **Zero-trust boundaries and bounded memory**: Separated data (`--addr`) and admin (`--admin-addr`) listeners, per-request cryptographic callback tokens, dial-time anti-SSRF callback policies, DNS-1123 atespace allowlists, capped sessions (`--max-sessions`), idle session GC, and fixed-capacity ring-buffer metrics.
+- **Zero-trust boundaries and bounded memory**: Separated data (`--addr`) and admin (`--admin-addr`) listeners, per-request cryptographic callback tokens, dial-time anti-SSRF callback policies, DNS-1123 atespace allowlists, capped sessions (`--max-sessions`), bounded replay cache (`--replay-max-entries`, `--replay-ttl`), idle session GC, and fixed-capacity ring-buffer metrics.
 - **Stdlib-only Go binary**: Zero third-party dependencies, multi-arch distroless container build, and fast `-race` test suite.
 
 ## Architecture
@@ -83,6 +86,7 @@ curl -s http://127.0.0.1:9090/v1alpha/metrics | jq .
 
 ## Examples
 
+- [Topology 1 In-Actor Replay](examples/in-actor-replay/README.md): Run `xplane` in `--infer-mode=direct-sync` with `--in-actor-replay=true`, `--actor-backend=kubectl-ate`, `--kv-backend=session-control`, and live admin config/SSE events.
 - [Sync OpenCode](examples/sync-opencode/README.md): Point OpenCode at `xplane`'s `/v1/chat/completions` Sync-to-Async bridge.
 - [Sync Codex](examples/sync-codex/README.md): Point Codex `0.175.0` at `xplane`'s `/v1/responses` bridge alongside a `codex-ws-proxy` exec sidecar.
 - [Async-Native Client](examples/async-native/README.md): Exercise `/v1/inference/background`, `/v1/tools/execute`, `202` headers, and `idle` -> `open` lifecycle transitions.

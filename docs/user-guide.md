@@ -1,6 +1,6 @@
 # xplane Operator and Developer User Guide
 
-This guide covers deploying, configuring, observing, and tuning **xplane** across all three operating modes.
+This guide covers deploying, configuring, observing, and tuning **xplane** across both Topology 2 (Modes A-C) and Topology 1 (Mode D).
 
 ## 1. Deployment Modes
 
@@ -34,15 +34,41 @@ Use Mode C on Kubernetes clusters running an HTTP Inference Gateway / Async Adap
 4. Isolate `--admin-addr=:9090` with a `NetworkPolicy` allowing only monitoring and control namespaces.
 5. Apply [examples/gke-llmd-async/xplane-deployment.yaml](../examples/gke-llmd-async/xplane-deployment.yaml).
 
+### Mode D: Topology 1 In-Actor Always-On Harness (`direct-sync` + Replay)
+
+Use Mode D when the agent harness runs inside the sandbox actor itself (for example Hermes or OpenCode in Agent Substrate) and calls `vLLM` / `llm-d-router` synchronously without an external `tool_executor` or async queue gateway.
+
+1. Start `xplane` with `--infer-mode=direct-sync`, `--actor-backend=ateapi-http` (recommended for distroless containers; use `--actor-backend=kubectl-ate` with optional `--kubectl-path` for local dev or custom images bundling `kubectl`), `--kv-backend=session-control`, `--atespaces=<your-atespace>`, and `--in-actor-replay=true`.
+2. Choose a prewarm strategy via `--prewarm-mode=open-loop-timer` (`--prewarm-lead-ms=400`) or `--prewarm-mode=demand-wake`.
+3. Point `--router-plugin-url` at `router-predictor-proxy` to supply trusted `PreRequest` (`E[T_llm_ms]`) and `ResponseComplete` (`E[T_tool_ms]` / `X-KV-Offload-Recommended`) predictions (client-supplied `X-LLM-Wait-Estimate-Ms` headers are ignored in `direct-sync` mode).
+4. Stamp every outbound actor LLM request with a deterministic `X-Agent-Call-Id: <session_id>:<turn>:<call>` and retry on TCP disconnect or `503` with `X-CPO-Suspended: true`. Replay cache entries are scoped by `(session_id, atespace, call_id, sha256(body))`, bounded by both `--replay-max-entries` and `--replay-max-bytes`, and never negative-cache `429`, `5xx`, or client disconnects. Note that when `stream: true` is sent with replay enabled, `xplane` buffers completion and emits OpenAI SSE frames (`direct-sync-buffered-sse`).
+5. See [examples/in-actor-replay](../examples/in-actor-replay/README.md) for a distroless Kubernetes manifest and runnable script.
+
 ## 2. CLI Flag Reference
 
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--addr` | `:8080` | Data-plane HTTP listen address. |
 | `--admin-addr` | `:9090` | Isolated admin-plane HTTP listen address (`/healthz`, `/readyz`, `/v1alpha/*`). Set empty to disable. |
-| `--infer-url` | `http://127.0.0.1:8081` | Upstream async inference gateway base URL. |
-| `--tool-url` | `http://127.0.0.1:8082` | Upstream async tool executor base URL. |
-| `--self-url` | `http://127.0.0.1:8080` | Externally reachable URL of `xplane` data plane used for callback interception. |
+| `--infer-mode` | `async-gateway` | Inference dispatch mode: `async-gateway` (Topology 2) or `direct-sync` (Topology 1). |
+| `--actor-backend` | `tool-executor` | Plane A actor backend: `tool-executor` (Topology 2), `kubectl-ate`, or `ateapi-http` (Topology 1). |
+| `--kv-backend` | `kv-api` | Plane B KV backend: `kv-api` (Topology 2 `/v1/kv/*`) or `session-control` (Topology 1 `llm-d-router` `/v1alpha/sessions/{id}/{archive,prefetch}`). |
+| `--infer-url` | `http://127.0.0.1:8081` | Upstream async inference gateway (`async-gateway`) or `vLLM` / `llm-d-router` (`direct-sync`) base URL. |
+| `--tool-url` | `http://127.0.0.1:8082` | Upstream async tool executor (`tool-executor`) or `ateapi` HTTP bridge base URL (not required for `--actor-backend=kubectl-ate`). |
+| `--router-plugin-url` | `""` | Optional `router-predictor-proxy` base URL for `direct-sync` `PreRequest` (`/v1/predict/llm`) and `ResponseComplete` (`/v1/predict/tool`) advisory calls. |
+| `--session-control-url` | `""` | `llm-d-router` `SessionControlAPI` base URL when `--kv-backend=session-control` (defaults to `--infer-url` when empty). |
+| `--atespace` | `default` | Default Agent Substrate atespace for `kubectl-ate`, `ateapi-http`, and `session-control` backends. |
+| `--ate-endpoint` | `""` | Optional ATE API endpoint for `kubectl-ate` or `ateapi-http` (falls back to `ATE_API_ENDPOINT`). |
+| `--ate-token-file` | `""` | Optional ATE token file (`kubectl-ate` falls back to `ATE_TOKEN_FILE` or `/var/run/ate/token` if mounted; `ateapi-http` falls back to `ATE_TOKEN_FILE`). |
+| `--wake-url-template` | `""` | Optional HTTP GET wake URL template for `ResumeActor` (supports `%s` for actor or `%s/.../%s` for atespace + actor). |
+| `--kubectl-path` | `kubectl` | Path to the `kubectl` binary when using `--actor-backend=kubectl-ate` (local dev or custom images). |
+| `--in-actor-replay` | `false` | Enable Topology 1 mid-LLM actor suspension + `X-Agent-Call-Id` replay for `in-actor-agent` actors. |
+| `--prewarm-mode` | `frame1` | Actor prewarm strategy after O1 suspend: `frame1`, `open-loop-timer`, or `demand-wake`. |
+| `--prewarm-lead-ms` | `400` | Lead time in ms before `E[T_llm_ms]` for `open-loop-timer` actor prewarm. |
+| `--replay-max-entries` | `4096` | Maximum cached/in-flight `X-Agent-Call-Id` entries in the replay store. |
+| `--replay-max-bytes` | `67108864` | Maximum total cached payload bytes (64 MiB default) retained in the replay store. |
+| `--replay-ttl` | `10m` | TTL before settled entries are evicted from the replay store. |
+| `--self-url` | `http://127.0.0.1:8080` | Externally reachable URL of `xplane` data plane used for Topology 2 callback interception. |
 | `--atespaces` | `""` | Comma-separated DNS-1123 allowlisted atespaces (empty disables allowlist). |
 | `--actor-domain` | `""` | Optional Host subdomain suffix for `<actor>.<atespace>.<actor-domain>` fallback (empty disables Host fallback). |
 | `--callback-allowlist` | `""` | Comma-separated allowlisted callback `host`, `host:port`, or `*.domain` entries. Allowlisted DNS hostnames may resolve to RFC1918/ULA cluster IPs while loopback and link-local remain blocked unless explicitly permitted via `--callback-allow-cidr` or exact `IP:port`. |
@@ -85,7 +111,16 @@ curl -s -X POST http://127.0.0.1:9090/v1alpha/sessions/sess-1/bind \
 # Inspect live session state, refcounts, KV tier, and actor state
 curl -s http://127.0.0.1:9090/v1alpha/sessions/sess-1 | jq .
 
-# Inspect JSON metrics, circuit breaker states, and bounded ring-buffer hop latency
+# Inspect or live-update optimization toggles, replay mode, prewarm mode, and thresholds
+curl -s http://127.0.0.1:9090/v1alpha/config | jq .
+curl -s -X POST http://127.0.0.1:9090/v1alpha/config \
+  -H "Content-Type: application/json" \
+  -d '{"in_actor_replay":true,"prewarm_mode":"open-loop-timer","prewarm_lead_ms":350,"suspend_threshold_ms":500}' | jq .
+
+# Stream live cross-plane decision events over SSE (with ring-buffer history replay)
+curl -N http://127.0.0.1:9090/v1alpha/events
+
+# Inspect JSON metrics, circuit breaker states, replay hits, and bounded ring-buffer hop latency
 curl -s http://127.0.0.1:9090/v1alpha/metrics | jq .
 
 # Inspect merged queue depths for KEDA / HPA autoscaling

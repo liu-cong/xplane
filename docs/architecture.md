@@ -9,7 +9,39 @@ This design document describes the internal architecture, concurrency invariants
 | Surface | Flag | Endpoints | Purpose |
 | --- | --- | --- | --- |
 | **Data Plane** | `--addr` (`:8080`) | `POST /v1/inference/background`, `POST /v1/chat/completions`, `POST /v1/responses`, `POST /v1/tools/execute`, `POST /v1/callbacks/infer`, `POST /v1/callbacks/frame1`, `POST /v1/callbacks/tool`, `POST /v1/callbacks/pubsub-push`, `POST /internal/sync-complete/{req_id}`, `POST /v1/sessions/{id}/state` (`open`, `idle`, `archive` only) | Request forwarding, Sync-to-Async bridging, and authenticated callback ingestion. No unvalidated `/v1/actors/*` or `/v1/kv/*` passthrough routes exist on this port. |
-| **Admin Plane** | `--admin-addr` (`:9090`) | `GET /healthz`, `GET /readyz`, `GET /v1alpha/metrics` (JSON), `GET /v1alpha/signals`, `POST /v1alpha/sessions/{id}/bind`, `GET /v1alpha/sessions/{id}`, `DELETE /v1alpha/sessions/{id}` | Kubernetes probes, JSON operational metrics, KEDA/HPA autoscaler signals, authoritative session bindings, and session deletion. |
+| **Admin Plane** | `--admin-addr` (`:9090`) | `GET /healthz`, `GET /readyz`, `GET/POST /v1alpha/config`, `GET /v1alpha/events` (SSE), `GET /v1alpha/metrics` (JSON), `GET /v1alpha/signals`, `POST /v1alpha/sessions/{id}/bind`, `GET /v1alpha/sessions/{id}`, `DELETE /v1alpha/sessions/{id}` | Kubernetes probes, live atomic policy toggles, real-time SSE decision feed, JSON operational metrics, KEDA/HPA autoscaler signals, authoritative session bindings, and session deletion. |
+
+## 1.5 Pluggable Plane Backends: Topology 2 vs. Topology 1
+
+`pkg/cpo` separates cross-plane orchestration from transport mechanics through three pluggable interfaces (`pkg/cpo/planes.go`), allowing Topology 1 and Topology 2 to share 100% of `pkg/protocol` and `pkg/policy`:
+
+| Interface | Topology 2 Default | Topology 1 Adapters (`pkg/cpo/adapters_topo1.go`) |
+| --- | --- | --- |
+| `InferencePlane` | `HTTPAsyncInferencePlane` (`--infer-mode=async-gateway`) | `DirectSyncInferencePlane` (`--infer-mode=direct-sync`, forwarding `/v1/chat/completions` and `/v1/responses` directly to `vLLM` / `llm-d-router`, plus optional `--router-plugin-url` `/v1/predict/llm` and `/v1/predict/tool` hooks) |
+| `ActorPlane` | `HTTPToolExecutorActorPlane` (`--actor-backend=tool-executor`) | `KubectlATEActorPlane` (`--actor-backend=kubectl-ate`, shell-free `kubectl ate suspend/resume/get actor` or HTTP `--wake-url-template`) and `ATEAPIHTTPActorPlane` (`--actor-backend=ateapi-http`) |
+| `KVPlane` | `HTTPKVPlane` (`--kv-backend=kv-api`, `/v1/kv/{id}/{offload,prefetch}`) | `SessionControlKVPlane` (`--kv-backend=session-control`, `llm-d-router` `/v1alpha/sessions/{id}/{archive,prefetch}` with `x-atespace`) |
+
+### Topology 1 Detach-and-Replay (`pkg/replay`) and Prewarm Modes
+
+When `--in-actor-replay=true` and an `in-actor-agent` request carries `X-Agent-Call-Id` with `E[T_llm_ms] >= --suspend-threshold-ms`:
+
+1. `xplane` validates session/actor boundaries FIRST, then claims the scoped key `(session_id, atespace, X-Agent-Call-Id, sha256(body))` in the entry- and byte-bounded, TTL-evicting single-flight replay store (`pkg/replay`, default `4096` entries / `64 MiB` / `10m` TTL). Retryable failures (`429`, `5xx`), transport errors, and client disconnects release the slot via `Release` without negative-caching.
+2. Upstream inference runs detached from the client socket (`context.WithoutCancel` bounded by `--sync-timeout`, tracked in `WaitSyncWaiters` for graceful shutdown drain), while `xplane` calls `SuspendActor` and returns HTTP `503 Service Unavailable` with `X-CPO-Suspended: true`, `Retry-After`, and `X-Agent-Call-Id`. If `SuspendActor` fails, `xplane` does NOT emit `503` and instead keeps the client waiting inline for the live response. Latency estimates in `direct-sync` mode are accepted strictly from `--router-plugin-url` `PreRequest`, never from untrusted client headers.
+3. Actor wake follows `--prewarm-mode`:
+   - `frame1` (default for Topology 2): early Frame-1 tool callback (`O2`).
+   - `open-loop-timer`: schedules `ResumeActor` at `max(0, E[T_llm_ms] - --prewarm-lead-ms)` (default `400ms`), with early wake if upstream completes first.
+   - `demand-wake`: wakes the actor as soon as detached upstream inference completes (`demand_wake_on_complete`), with bounded retry on transient `ResumeActor` failures so actors are never stranded suspended.
+4. When the woken actor retries with the identical session, atespace, `X-Agent-Call-Id`, and body, `xplane` either blocks on the pending entry's `doneCh` (honoring `r.Context().Done()`) or immediately serves the cached response with `X-CPO-Replay-Hit: true` and zero duplicate upstream LLM calls.
+5. **Safety invariant**: If `X-Agent-Call-Id` is absent, `--in-actor-replay=false`, or the request did not claim replay ownership (`replayOwned == false`), `xplane` NEVER suspends an `in-actor-agent` mid-LLM call.
+
+### Response-Triggered Plane B
+
+In `--infer-mode=direct-sync` (and on completed async responses carrying tool-wait headers), tools execute inside the actor without calling `/v1/tools/execute`. Whenever an LLM completion carries `X-Tool-Wait-Estimate-Ms` or `X-KV-Offload-Recommended: true` (from upstream or `--router-plugin-url` `/v1/predict/tool`), `xplane` evaluates `OnResponseToolWait` (requiring `inFlightLLM == 0` and `epoch == completedEpoch`) and triggers `O4` (`OffloadKV` -> lead-time `PrefetchKV` -> heavy-tail clean-evict to `G3`) directly from the response path. Arrival of the next LLM turn cancels any pending session timer and prefetches KV immediately if it is still offloaded.
+
+### Live Config and SSE Decision Feed
+
+- `GET /v1alpha/config` and `POST /v1alpha/config` read and atomically update `O1`-`O6` flags, `in_actor_replay`, `prewarm_mode`, `prewarm_lead_ms`, `suspend_threshold_ms`, and `kv_offload_threshold_ms` (plus `plane_a_enabled`, `plane_b_enabled`, and `actor_prewarm_lead_ms` aliases) under lock with strict validation (`DisallowUnknownFields` and explicit `0` threshold support).
+- `GET /v1alpha/events` serves `text/event-stream` with initial ring-buffer history replay (`128` events), `15s` keepalives, bounded concurrent subscribers (`64`), bounded per-subscriber channels (`64` events, non-blocking drop-oldest), and immediate exit on `BeginDrain()` so `adminSrv.Shutdown` completes without waiting for timeouts.
 
 ## 2. Inference Gateway Boundary (`llm-d-async:v1.1.0`)
 
@@ -66,7 +98,12 @@ sequenceDiagram
 | `X-Tool-Stateful` | Tool Plane | bool | Informational header propagated through to clients. |
 | `X-Tool-Route-Target` | Tool Plane | `substrate-actor` \| `stateless-pod-pool` | Informational header propagated through to clients. |
 | `X-Orchestrator-Wake-Wait-Ms` | xplane | float64 >= 0 | Reports wall-clock milliseconds a tool request waited behind in-flight suspend/prewarm barriers. |
-| `X-XPlane-Bridge-Mode` | xplane | `sync-to-async` \| `sync-to-async-buffered-sse` | Identifies Sync-to-Async bridged responses. |
+| `X-XPlane-Bridge-Mode` | xplane | `sync-to-async` \| `sync-to-async-buffered-sse` \| `direct-sync` \| `direct-sync-buffered-sse` \| `direct-sync-sse` | Identifies Sync-to-Async or Direct-Sync bridged responses. |
+| `X-Agent-Call-Id` | In-Actor Client / xplane | string | Deterministic idempotency key (`<session_id>:<turn>:<call>`) enabling Topology 1 mid-LLM suspend + zero-duplicate replay when `--in-actor-replay=true`. |
+| `X-Actor-Name` | In-Actor Client | string | Fallback actor name header when `Ate-Target-Actor` and body `actor_id` are absent (still subject to `--atespaces` allowlist when enabled). |
+| `X-CPO-Suspended` | xplane | `true` | Returned on HTTP `503` with `Retry-After` when an `in-actor-agent` turn is detached and suspended mid-LLM wait. |
+| `X-CPO-Replay-Hit` | xplane | `true` \| `false` | Indicates whether an `X-Agent-Call-Id` response was served from the replay store (`true`) or live upstream (`false`). |
+| `X-KV-Offload-Recommended` | Router / Router Plugin | `true` \| `false` | Triggers response-path `O4` KV offload when tools run inside the actor without `/v1/tools/execute`. |
 
 All RFC 7230 hop-by-hop response headers (`Connection`, `Keep-Alive`, `Proxy-Authenticate`, `Proxy-Authorization`, `Te`, `Trailer`, `Transfer-Encoding`, `Upgrade`, and headers listed in `Connection`) plus `Content-Length` are stripped before relaying upstream responses.
 

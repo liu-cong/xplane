@@ -157,3 +157,70 @@ func TestGracefulShutdown_Readyz503AndCallbackDrain(t *testing.T) {
 		t.Fatal("run() did not exit promptly after waiters drained")
 	}
 }
+
+func TestTopo1FlagsAndBuildOrchestrator(t *testing.T) {
+	t.Parallel()
+
+	cfg, err := parseFlags([]string{
+		"--addr=127.0.0.1:0",
+		"--admin-addr=127.0.0.1:0",
+		"--infer-mode=direct-sync",
+		"--infer-url=http://127.0.0.1:8000",
+		"--router-plugin-url=http://127.0.0.1:8086",
+		"--actor-backend=kubectl-ate",
+		"--kv-backend=session-control",
+		"--session-control-url=http://127.0.0.1:8000",
+		"--atespace=agent-prod",
+		"--in-actor-replay=true",
+		"--prewarm-mode=open-loop-timer",
+		"--prewarm-lead-ms=350",
+		"--replay-max-entries=2048",
+		"--replay-ttl=5m",
+	}, io.Discard)
+	if err != nil {
+		t.Fatalf("parseFlags Topo1: %v", err)
+	}
+	orch, err := buildOrchestrator(cfg)
+	if err != nil {
+		t.Fatalf("buildOrchestrator Topo1: %v", err)
+	}
+	defer orch.Close()
+
+	rt := orch.RuntimeConfig()
+	if !rt.InActorReplay || rt.PrewarmMode != protocol.PrewarmModeOpenLoopTimer || rt.PrewarmLeadMs != 350 {
+		t.Fatalf("unexpected Topo1 runtime config: %+v", rt)
+	}
+	if rt.InferMode != "direct-sync" || rt.ActorBackend != "kubectl-ate" || rt.KVBackend != "session-control" {
+		t.Fatalf("unexpected Topo1 backend modes: %+v", rt)
+	}
+
+	// Explicit 0 thresholds on CLI must stick instead of reverting to defaults.
+	zeroCfg, err := parseFlags([]string{
+		"--infer-mode=direct-sync",
+		"--infer-url=http://127.0.0.1:8000",
+		"--actor-backend=kubectl-ate",
+		"--kv-backend=session-control",
+		"--suspend-threshold-ms=0",
+		"--prewarm-lead-ms=0",
+		"--kv-offload-threshold-ms=0",
+	}, io.Discard)
+	if err != nil {
+		t.Fatalf("parseFlags explicit zero: %v", err)
+	}
+	zeroOrch, err := buildOrchestrator(zeroCfg)
+	if err != nil {
+		t.Fatalf("buildOrchestrator explicit zero: %v", err)
+	}
+	defer zeroOrch.Close()
+	zrt := zeroOrch.RuntimeConfig()
+	if zrt.SuspendThresholdMs != 0 || zrt.PrewarmLeadMs != 0 || zrt.KVOffloadThresholdMs != 0 {
+		t.Fatalf("CLI explicit zero reverted to defaults: %+v", zrt)
+	}
+
+	// Invalid backend mode must fail hard at boundary.
+	badCfg := cfg
+	badCfg.inferMode = "invalid-mode"
+	if _, err := buildOrchestrator(badCfg); err == nil {
+		t.Fatal("expected invalid --infer-mode to fail")
+	}
+}

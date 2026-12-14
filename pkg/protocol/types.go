@@ -30,6 +30,14 @@ const (
 	HeaderToolRouteTarget        = "X-Tool-Route-Target"
 	HeaderOrchestratorWakeWaitMs = "X-Orchestrator-Wake-Wait-Ms"
 	HeaderBridgeMode             = "X-XPlane-Bridge-Mode"
+	HeaderAgentCallID            = "X-Agent-Call-Id"
+	HeaderActorName              = "X-Actor-Name"
+	HeaderCPOSuspended           = "X-CPO-Suspended"
+	HeaderCPOReplayHit           = "X-CPO-Replay-Hit"
+	HeaderCPOSuspendRecommended  = "X-CPO-Suspend-Recommended"
+	HeaderKVOffloadRecommended   = "X-KV-Offload-Recommended"
+	HeaderKVPrewarmDelayMs       = "X-KV-Prewarm-Delay-Ms"
+	HeaderToolPredictedName      = "X-Tool-Predicted-Name"
 )
 
 // Canonical route targets advertised in HeaderToolRouteTarget.
@@ -47,6 +55,7 @@ const (
 	DefaultKVPrefetchMaxEstMs       = 12000.0
 	DefaultKVPrefetchLeadFraction   = 0.85
 	DefaultKVPrefetchWatchdogWaitMs = 1500.0
+	DefaultPrewarmLeadMs            = 400.0
 )
 
 // Sentinel errors returned at system boundaries.
@@ -66,6 +75,7 @@ var (
 	ErrInvalidKVTier        = errors.New("protocol: invalid KV tier")
 	ErrInvalidKVHintAction  = errors.New("protocol: invalid KV hint action")
 	ErrInvalidActorRole     = errors.New("protocol: invalid actor role")
+	ErrInvalidPrewarmMode   = errors.New("protocol: invalid prewarm mode")
 	ErrInvalidPayload       = errors.New("protocol: invalid request payload")
 	ErrBodyTooLarge         = errors.New("protocol: request body exceeds maximum size")
 	ErrServiceClosed        = errors.New("protocol: service is closed")
@@ -94,6 +104,28 @@ const (
 func (r ActorRole) Valid() bool {
 	switch r {
 	case ActorRoleToolExecutor, ActorRoleInActorAgent:
+		return true
+	default:
+		return false
+	}
+}
+
+// PrewarmMode selects when a suspended actor is woken after O1 suspension.
+type PrewarmMode string
+
+const (
+	// PrewarmModeFrame1 wakes actors on early Frame-1 tool_call callbacks (O2, default for Topology 2).
+	PrewarmModeFrame1 PrewarmMode = "frame1"
+	// PrewarmModeOpenLoopTimer schedules actor wake at max(0, E[T_llm_ms] - PrewarmLeadMs).
+	PrewarmModeOpenLoopTimer PrewarmMode = "open-loop-timer"
+	// PrewarmModeDemandWake wakes the actor as soon as detached upstream inference completes.
+	PrewarmModeDemandWake PrewarmMode = "demand-wake"
+)
+
+// Valid reports whether m is a recognized PrewarmMode.
+func (m PrewarmMode) Valid() bool {
+	switch m {
+	case PrewarmModeFrame1, PrewarmModeOpenLoopTimer, PrewarmModeDemandWake:
 		return true
 	default:
 		return false

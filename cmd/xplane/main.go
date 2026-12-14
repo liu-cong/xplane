@@ -20,38 +20,58 @@ import (
 	"github.com/liu-cong/xplane/pkg/cpo"
 	"github.com/liu-cong/xplane/pkg/policy"
 	"github.com/liu-cong/xplane/pkg/protocol"
+	"github.com/liu-cong/xplane/pkg/replay"
 )
 
 type cliConfig struct {
-	addr                 string
-	adminAddr            string
-	inferURL             string
-	toolURL              string
-	selfURL              string
-	atespaces            string
-	actorDomain          string
-	callbackAllowlist    string
-	callbackAllowCIDR    string
-	callbackSecret       string
-	maxBodyBytes         int64
-	maxSessions          int
-	idleTimeout          time.Duration
-	idleRetention        time.Duration
-	stopGrace            time.Duration
-	callbackTTL          time.Duration
-	reconcileInterval    time.Duration
-	controlTimeout       time.Duration
-	syncTimeout          time.Duration
-	drainDelay           time.Duration
-	shutdownGrace        time.Duration
-	suspendThresholdMs   float64
-	kvOffloadThresholdMs float64
-	o1                   bool
-	o2                   bool
-	o3                   bool
-	o4                   bool
-	o5                   bool
-	o6                   bool
+	addr                  string
+	adminAddr             string
+	inferURL              string
+	toolURL               string
+	selfURL               string
+	inferMode             string
+	actorBackend          string
+	kvBackend             string
+	routerPluginURL       string
+	sessionControlURL     string
+	atespace              string
+	ateEndpoint           string
+	ateTokenFile          string
+	wakeURLTemplate       string
+	kubectlPath           string
+	atespaces             string
+	actorDomain           string
+	callbackAllowlist     string
+	callbackAllowCIDR     string
+	callbackSecret        string
+	maxBodyBytes          int64
+	maxSessions           int
+	idleTimeout           time.Duration
+	idleRetention         time.Duration
+	stopGrace             time.Duration
+	callbackTTL           time.Duration
+	reconcileInterval     time.Duration
+	controlTimeout        time.Duration
+	syncTimeout           time.Duration
+	drainDelay            time.Duration
+	shutdownGrace         time.Duration
+	suspendThresholdMs    float64
+	kvOffloadThresholdMs  float64
+	inActorReplay         bool
+	prewarmMode           string
+	prewarmLeadMs         float64
+	suspendThresholdSet   bool
+	kvOffloadThresholdSet bool
+	prewarmLeadSet        bool
+	replayMaxEntries      int
+	replayMaxBytes        int64
+	replayTTL             time.Duration
+	o1                    bool
+	o2                    bool
+	o3                    bool
+	o4                    bool
+	o5                    bool
+	o6                    bool
 }
 
 func parseFlags(args []string, stderr io.Writer) (cliConfig, error) {
@@ -61,9 +81,19 @@ func parseFlags(args []string, stderr io.Writer) (cliConfig, error) {
 	var cfg cliConfig
 	fs.StringVar(&cfg.addr, "addr", ":8080", "Data-plane HTTP listen address")
 	fs.StringVar(&cfg.adminAddr, "admin-addr", ":9090", "Admin-plane HTTP listen address (/healthz, /readyz, /v1alpha/*)")
-	fs.StringVar(&cfg.inferURL, "infer-url", "http://127.0.0.1:8081", "Upstream async inference gateway base URL")
-	fs.StringVar(&cfg.toolURL, "tool-url", "http://127.0.0.1:8082", "Upstream async tool executor base URL")
-	fs.StringVar(&cfg.selfURL, "self-url", "http://127.0.0.1:8080", "Externally reachable base URL for xplane callbacks")
+	fs.StringVar(&cfg.inferURL, "infer-url", "http://127.0.0.1:8081", "Upstream inference gateway (async-gateway) or vLLM/llm-d-router (direct-sync) base URL")
+	fs.StringVar(&cfg.toolURL, "tool-url", "http://127.0.0.1:8082", "Upstream async tool executor (tool-executor) or ateapi HTTP bridge base URL")
+	fs.StringVar(&cfg.selfURL, "self-url", "http://127.0.0.1:8080", "Externally reachable base URL for xplane callbacks (Topology 2 async-gateway mode)")
+	fs.StringVar(&cfg.inferMode, "infer-mode", string(cpo.InferModeAsyncGateway), "Inference dispatch mode: async-gateway (Topology 2) | direct-sync (Topology 1)")
+	fs.StringVar(&cfg.actorBackend, "actor-backend", string(cpo.ActorBackendToolExecutor), "Plane A actor backend: tool-executor (Topology 2) | kubectl-ate | ateapi-http (Topology 1)")
+	fs.StringVar(&cfg.kvBackend, "kv-backend", string(cpo.KVBackendKVAPI), "Plane B KV backend: kv-api (Topology 2) | session-control (Topology 1 llm-d-router SessionControlAPI)")
+	fs.StringVar(&cfg.routerPluginURL, "router-plugin-url", "", "Optional router-predictor-proxy base URL for direct-sync PreRequest/ResponseComplete advisory hooks")
+	fs.StringVar(&cfg.sessionControlURL, "session-control-url", "", "llm-d-router SessionControlAPI base URL for --kv-backend=session-control (defaults to --infer-url)")
+	fs.StringVar(&cfg.atespace, "atespace", "default", "Default Agent Substrate atespace for kubectl-ate, ateapi-http, and session-control backends")
+	fs.StringVar(&cfg.ateEndpoint, "ate-endpoint", "", "Optional ATE API endpoint for kubectl-ate or ateapi-http (defaults to ATE_API_ENDPOINT)")
+	fs.StringVar(&cfg.ateTokenFile, "ate-token-file", "", "Optional ATE token file path (kubectl-ate defaults to ATE_TOKEN_FILE or /var/run/ate/token if mounted; ateapi-http defaults to ATE_TOKEN_FILE)")
+	fs.StringVar(&cfg.wakeURLTemplate, "wake-url-template", "", "Optional HTTP GET wake URL template for ResumeActor (e.g. http://atenet-router/actors/%s/ready)")
+	fs.StringVar(&cfg.kubectlPath, "kubectl-path", "kubectl", "Path to kubectl binary for --actor-backend=kubectl-ate (local dev or custom images)")
 	fs.StringVar(&cfg.atespaces, "atespaces", "", "Comma-separated DNS-1123 allowlisted atespaces (empty disables allowlist)")
 	fs.StringVar(&cfg.actorDomain, "actor-domain", "", "Optional Host subdomain suffix for <actor>.<atespace>.<actor-domain> fallback (empty disables Host fallback)")
 	fs.StringVar(&cfg.callbackAllowlist, "callback-allowlist", "", "Comma-separated allowlisted callback host, host:port, or *.domain entries")
@@ -75,14 +105,20 @@ func parseFlags(args []string, stderr io.Writer) (cliConfig, error) {
 	fs.DurationVar(&cfg.idleRetention, "idle-retention", 1*time.Hour, "Retention period for idle/archived sessions before garbage collection")
 	fs.DurationVar(&cfg.stopGrace, "stop-grace", 2*time.Second, "Dwell window after finish_reason=stop before suspending tool-executor actors")
 	fs.DurationVar(&cfg.callbackTTL, "callback-ttl", 1*time.Hour, "TTL before evicting undelivered callback routes")
-	fs.DurationVar(&cfg.reconcileInterval, "reconcile-interval", 5*time.Second, "Periodic interval for idle sweep, callback TTL eviction, and session GC")
+	fs.DurationVar(&cfg.reconcileInterval, "reconcile-interval", 5*time.Second, "Periodic interval for idle sweep, callback TTL eviction, replay TTL eviction, and session GC")
 	fs.DurationVar(&cfg.controlTimeout, "control-timeout", 2*time.Second, "Timeout for advisory cross-plane control RPCs (suspend, prewarm, KV offload/prefetch)")
-	fs.DurationVar(&cfg.syncTimeout, "sync-timeout", 5*time.Minute, "Maximum wait duration for bridged synchronous requests")
+	fs.DurationVar(&cfg.syncTimeout, "sync-timeout", 5*time.Minute, "Maximum wait duration for bridged synchronous and detached replay requests")
 	fs.DurationVar(&cfg.drainDelay, "drain-delay", 0, "Delay after marking /readyz 503 to let load balancers stop routing new traffic")
 	fs.DurationVar(&cfg.shutdownGrace, "shutdown-grace", 25*time.Second, "Maximum time to drain in-flight sync waiters while keeping callbacks open before shutdown")
-	fs.Float64Var(&cfg.suspendThresholdMs, "suspend-threshold-ms", protocol.DefaultSuspendThresholdMs, "Minimum 202 X-LLM-Wait-Estimate-Ms to trigger O1 actor suspend")
-	fs.Float64Var(&cfg.kvOffloadThresholdMs, "kv-offload-threshold-ms", protocol.DefaultKVOffloadThresholdMs, "Minimum 202 X-Tool-Wait-Estimate-Ms to trigger O4 KV offload")
-	fs.BoolVar(&cfg.o1, "o1-actor-suspend", true, "Enable O1: suspend stateful tool-executor actor on long LLM wait")
+	fs.Float64Var(&cfg.suspendThresholdMs, "suspend-threshold-ms", protocol.DefaultSuspendThresholdMs, "Minimum X-LLM-Wait-Estimate-Ms to trigger O1 actor suspend")
+	fs.Float64Var(&cfg.kvOffloadThresholdMs, "kv-offload-threshold-ms", protocol.DefaultKVOffloadThresholdMs, "Minimum X-Tool-Wait-Estimate-Ms to trigger O4 KV offload")
+	fs.BoolVar(&cfg.inActorReplay, "in-actor-replay", false, "Enable Topology 1 mid-LLM suspend + X-Agent-Call-Id replay for in-actor-agent harnesses")
+	fs.StringVar(&cfg.prewarmMode, "prewarm-mode", string(protocol.PrewarmModeFrame1), "Actor prewarm strategy: frame1 | open-loop-timer | demand-wake")
+	fs.Float64Var(&cfg.prewarmLeadMs, "prewarm-lead-ms", protocol.DefaultPrewarmLeadMs, "Lead time in ms before E[T_llm_ms] for open-loop-timer actor prewarm")
+	fs.IntVar(&cfg.replayMaxEntries, "replay-max-entries", replay.DefaultMaxEntries, "Maximum entries cached in the X-Agent-Call-Id replay store")
+	fs.Int64Var(&cfg.replayMaxBytes, "replay-max-bytes", replay.DefaultMaxBytes, "Maximum total cached payload bytes in the X-Agent-Call-Id replay store")
+	fs.DurationVar(&cfg.replayTTL, "replay-ttl", replay.DefaultTTL, "TTL for settled entries in the X-Agent-Call-Id replay store")
+	fs.BoolVar(&cfg.o1, "o1-actor-suspend", true, "Enable O1: suspend actor on long LLM wait")
 	fs.BoolVar(&cfg.o2, "o2-frame1-prewarm", true, "Enable O2: overlap actor wake via Frame-1 tool_call callback")
 	fs.BoolVar(&cfg.o3, "o3-stateless-routing", true, "Enable O3: skip actor pre-warm when Frame-1 indicates a stateless tool")
 	fs.BoolVar(&cfg.o4, "o4-kv-offload", true, "Enable O4: offload KV cache on long tool wait with proactive prefetch")
@@ -92,6 +128,16 @@ func parseFlags(args []string, stderr io.Writer) (cliConfig, error) {
 	if err := fs.Parse(args); err != nil {
 		return cliConfig{}, err
 	}
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "suspend-threshold-ms":
+			cfg.suspendThresholdSet = true
+		case "kv-offload-threshold-ms":
+			cfg.kvOffloadThresholdSet = true
+		case "prewarm-lead-ms":
+			cfg.prewarmLeadSet = true
+		}
+	})
 	return cfg, nil
 }
 
@@ -125,13 +171,41 @@ func buildOrchestrator(cfg cliConfig) (*cpo.CrossPlaneOrchestrator, error) {
 	flags.KVOffloadOnToolWait = cfg.o4
 	flags.SessionIdleSleep = cfg.o5
 	flags.SessionInvokeKVPrewarm = cfg.o6
-	flags.SuspendThresholdMs = cfg.suspendThresholdMs
-	flags.KVOffloadThresholdMs = cfg.kvOffloadThresholdMs
+	flags.InActorReplay = cfg.inActorReplay
+	flags.PrewarmMode = protocol.PrewarmMode(strings.ToLower(strings.TrimSpace(cfg.prewarmMode)))
+	if cfg.prewarmLeadSet {
+		flags.SetPrewarmLeadMs(cfg.prewarmLeadMs)
+	} else {
+		flags.PrewarmLeadMs = cfg.prewarmLeadMs
+	}
+	if cfg.suspendThresholdSet {
+		flags.SetSuspendThresholdMs(cfg.suspendThresholdMs)
+	} else {
+		flags.SuspendThresholdMs = cfg.suspendThresholdMs
+	}
+	if cfg.kvOffloadThresholdSet {
+		flags.SetKVOffloadThresholdMs(cfg.kvOffloadThresholdMs)
+	} else {
+		flags.KVOffloadThresholdMs = cfg.kvOffloadThresholdMs
+	}
 
 	return cpo.New(cpo.Config{
 		InferGatewayURL:   cfg.inferURL,
 		ToolExecutorURL:   cfg.toolURL,
 		SelfBaseURL:       cfg.selfURL,
+		InferMode:         cpo.InferMode(strings.ToLower(strings.TrimSpace(cfg.inferMode))),
+		ActorBackend:      cpo.ActorBackend(strings.ToLower(strings.TrimSpace(cfg.actorBackend))),
+		KVBackend:         cpo.KVBackend(strings.ToLower(strings.TrimSpace(cfg.kvBackend))),
+		RouterPluginURL:   cfg.routerPluginURL,
+		SessionControlURL: cfg.sessionControlURL,
+		Atespace:          cfg.atespace,
+		ATEEndpoint:       cfg.ateEndpoint,
+		ATETokenFile:      cfg.ateTokenFile,
+		WakeURLTemplate:   cfg.wakeURLTemplate,
+		KubectlPath:       cfg.kubectlPath,
+		ReplayMaxEntries:  cfg.replayMaxEntries,
+		ReplayMaxBytes:    cfg.replayMaxBytes,
+		ReplayTTL:         cfg.replayTTL,
 		CallbackSecret:    cfg.callbackSecret,
 		CallbackPolicy:    cbPolicy,
 		ActorDomain:       cfg.actorDomain,
@@ -246,7 +320,8 @@ func run(ctx context.Context, cfg cliConfig, stdout io.Writer, onReady func(data
 
 	errCh := make(chan error, 2)
 	go func() {
-		fmt.Fprintf(stdout, "xplane data plane listening on %s (infer=%s tool=%s self=%s)\n", dataLn.Addr(), cfg.inferURL, cfg.toolURL, cfg.selfURL)
+		fmt.Fprintf(stdout, "xplane data plane listening on %s (infer_mode=%s actor_backend=%s kv_backend=%s in_actor_replay=%v prewarm=%s infer=%s)\n",
+			dataLn.Addr(), cfg.inferMode, cfg.actorBackend, cfg.kvBackend, cfg.inActorReplay, cfg.prewarmMode, cfg.inferURL)
 		if err := dataSrv.Serve(dataLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- fmt.Errorf("data server: %w", err)
 		}

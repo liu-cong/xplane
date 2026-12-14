@@ -1,0 +1,89 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: xplane-topo1
+  namespace: llm-d-agent-substrate
+  labels:
+    app: xplane-topo1
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: xplane-topo1
+  template:
+    metadata:
+      labels:
+        app: xplane-topo1
+    spec:
+      terminationGracePeriodSeconds: 40
+      containers:
+        - name: xplane
+          image: ghcr.io/liu-cong/xplane:v0.1.0
+          args:
+            - --addr=:8080
+            - --admin-addr=:9090
+            - --infer-mode=direct-sync
+            - --infer-url=http://llm-d-router.llm-d-agent-substrate.svc.cluster.local:8000
+            - --router-plugin-url=http://router-predictor-proxy.llm-d-agent-substrate.svc.cluster.local:8086
+            - --actor-backend=ateapi-http
+            - --ate-endpoint=http://ateapi.ate-system.svc.cluster.local:8080
+            - --kv-backend=session-control
+            - --session-control-url=http://llm-d-router.llm-d-agent-substrate.svc.cluster.local:8000
+            - --atespace=agent-hermes-interactive
+            - --atespaces=agent-hermes-interactive
+            - --wake-url-template=http://atenet-router.ate-system.svc.cluster.local/actors/%s/ready
+            - --in-actor-replay=true
+            - --prewarm-mode=open-loop-timer
+            - --prewarm-lead-ms=400
+            - --suspend-threshold-ms=500
+            - --kv-offload-threshold-ms=1500
+            - --replay-max-entries=4096
+            - --replay-max-bytes=67108864
+            - --replay-ttl=10m
+            - --drain-delay=2s
+            - --shutdown-grace=25s
+          ports:
+            - name: data
+              containerPort: 8080
+            - name: admin
+              containerPort: 9090
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: admin
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: admin
+            initialDelaySeconds: 2
+            periodSeconds: 5
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: xplane-topo1
+  namespace: llm-d-agent-substrate
+spec:
+  selector:
+    app: xplane-topo1
+  ports:
+    - name: data
+      port: 8080
+      targetPort: data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: xplane-topo1-admin
+  namespace: llm-d-agent-substrate
+spec:
+  selector:
+    app: xplane-topo1
+  ports:
+    - name: admin
+      port: 9090
+      targetPort: admin

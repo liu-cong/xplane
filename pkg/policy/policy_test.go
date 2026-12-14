@@ -376,3 +376,73 @@ func TestBoundedSessions_FailOpenCap_Delete_Backoff_AndUnconditionalGC(t *testin
 		t.Fatalf("I1: admin-bound session lost or mutated after GC: ok=%v snap=%+v", ok, snap)
 	}
 }
+
+func TestInActorReplayPolicy_PrewarmModesAndLiveConfigUpdate(t *testing.T) {
+	t.Parallel()
+
+	flags := DefaultOptimizationFlags()
+	flags.InActorReplay = false
+	flags.PrewarmMode = protocol.PrewarmModeOpenLoopTimer
+	flags.PrewarmLeadMs = 400.0
+	eng := NewEngine(EngineConfig{Flags: flags})
+	defer eng.Close()
+
+	if err := eng.BindSession("s-agent", "default/agent-1", protocol.ActorRoleInActorAgent); err != nil {
+		t.Fatalf("BindSession: %v", err)
+	}
+	begin, err := eng.BeginLLMRequest("s-agent", "", "")
+	if err != nil {
+		t.Fatalf("BeginLLMRequest: %v", err)
+	}
+
+	// 1. InActorReplay=false skips in-actor-agent EVEN WITH hasCallID=true.
+	if dec := eng.OnLLMAcceptedWithCallID("s-agent", begin.Epoch, 1500, true); dec.ShouldSuspend || !dec.SkippedRole {
+		t.Fatalf("InActorReplay=false should skip in-actor-agent, got %+v", dec)
+	}
+
+	// 2. Atomically enable InActorReplay via UpdateFlags.
+	if _, err := eng.UpdateFlags(func(f *OptimizationFlags) error {
+		f.InActorReplay = true
+		f.PrewarmMode = protocol.PrewarmModeOpenLoopTimer
+		f.PrewarmLeadMs = 400
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateFlags enable InActorReplay: %v", err)
+	}
+
+	// 3. InActorReplay=true STILL skips in-actor-agent when hasCallID=false!
+	if dec := eng.OnLLMAcceptedWithCallID("s-agent", begin.Epoch, 1500, false); dec.ShouldSuspend || !dec.SkippedRole {
+		t.Fatalf("hasCallID=false must NEVER suspend in-actor-agent, got %+v", dec)
+	}
+
+	// 4. InActorReplay=true + hasCallID=true suspends and computes open-loop-timer delay = 1500 - 400 = 1100ms.
+	dec := eng.OnLLMAcceptedWithCallID("s-agent", begin.Epoch, 1500, true)
+	if !dec.ShouldSuspend || dec.ActorID != "default/agent-1" || dec.PrewarmMode != protocol.PrewarmModeOpenLoopTimer || dec.PrewarmDelayMs != 1100 {
+		t.Fatalf("expected O1 suspend with open-loop-timer 1100ms, got %+v", dec)
+	}
+	eng.CompleteSuspend("s-agent", dec.ActorID, dec.Done, true)
+
+	// 5. ClaimActorPrewarm wakes suspended in-actor-agent when hasCallID=true.
+	pw := eng.ClaimActorPrewarm("s-agent", true)
+	if !pw.ShouldPrewarm || pw.ActorID != "default/agent-1" {
+		t.Fatalf("ClaimActorPrewarm failed: %+v", pw)
+	}
+	eng.CompletePrewarm("s-agent", pw.ActorID, pw.Done, true)
+
+	// 6. Invalid UpdateFlags (bad PrewarmMode / negative threshold) fails hard without mutating active flags.
+	if _, err := eng.UpdateFlags(func(f *OptimizationFlags) error {
+		f.PrewarmMode = protocol.PrewarmMode("bogus")
+		return nil
+	}); !errors.Is(err, protocol.ErrInvalidPrewarmMode) {
+		t.Fatalf("invalid PrewarmMode err = %v, want ErrInvalidPrewarmMode", err)
+	}
+	if _, err := eng.UpdateFlags(func(f *OptimizationFlags) error {
+		f.SuspendThresholdMs = -10
+		return nil
+	}); !errors.Is(err, protocol.ErrInvalidConfig) {
+		t.Fatalf("negative threshold err = %v, want ErrInvalidConfig", err)
+	}
+	if cur := eng.Flags(); cur.PrewarmMode != protocol.PrewarmModeOpenLoopTimer || !cur.InActorReplay {
+		t.Fatalf("active flags mutated on failed UpdateFlags: %+v", cur)
+	}
+}

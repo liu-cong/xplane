@@ -18,7 +18,6 @@ import (
 	"io"
 	"math"
 	"net/http"
-	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -28,6 +27,7 @@ import (
 
 	"github.com/liu-cong/xplane/pkg/policy"
 	"github.com/liu-cong/xplane/pkg/protocol"
+	"github.com/liu-cong/xplane/pkg/replay"
 )
 
 const (
@@ -75,12 +75,36 @@ type Config struct {
 	ControlClient     *http.Client
 	CallbackClient    *http.Client
 	Now               func() time.Time
+
+	// Pluggable Topology 1 / Topology 2 backend selectors and optional drivers.
+	InferMode         InferMode
+	ActorBackend      ActorBackend
+	KVBackend         KVBackend
+	RouterPluginURL   string
+	SessionControlURL string
+	Atespace          string
+	ATEEndpoint       string
+	ATETokenFile      string
+	WakeURLTemplate   string
+	KubectlPath       string
+	CommandRunner     CommandRunner
+	ReplayMaxEntries  int
+	ReplayMaxBytes    int64
+	ReplayTTL         time.Duration
+	EventRingCapacity int
+	MaxSSESubscribers int
+
+	ReplayStore *replay.Store
+	InferPlane  InferencePlane
+	ActorPlane  ActorPlane
+	KVPlane     KVPlane
 }
 
 // Metrics reports operational counters, optimization triggers, circuit breaker
 // health, and bounded-ring-buffer hop latency percentiles.
 type Metrics struct {
 	InferRequestsProxied     int64                         `json:"infer_requests_proxied"`
+	DirectSyncRequests       int64                         `json:"direct_sync_requests"`
 	SyncRequestsBridged      int64                         `json:"sync_requests_bridged"`
 	SyncRequestsStreamed     int64                         `json:"sync_requests_streamed"`
 	ToolRequestsProxied      int64                         `json:"tool_requests_proxied"`
@@ -90,9 +114,12 @@ type Metrics struct {
 	ActorPrewarmsTriggered   int64                         `json:"actor_prewarms_triggered"`
 	StatelessPrewarmsSkipped int64                         `json:"stateless_prewarms_skipped"`
 	RoleSuspendsSkipped      int64                         `json:"role_suspends_skipped"`
+	ReplayHits               int64                         `json:"replay_hits"`
+	ReplayEntries            int                           `json:"replay_entries"`
 	KVOffloadsTriggered      int64                         `json:"kv_offloads_triggered"`
 	KVPrefetchesTriggered    int64                         `json:"kv_prefetches_triggered"`
 	KVWatchdogReOffloads     int64                         `json:"kv_watchdog_reoffloads"`
+	ResponsePlaneBTriggers   int64                         `json:"response_plane_b_triggers"`
 	IdleTransitions          int64                         `json:"idle_transitions"`
 	SessionsGarbageCollected int64                         `json:"sessions_garbage_collected"`
 	SessionsUntrackedCap     int64                         `json:"sessions_untracked_cap"`
@@ -155,6 +182,9 @@ func (e *controlStatusError) Error() string {
 }
 
 func isActorGoneError(err error) bool {
+	if errors.Is(err, ErrActorGone) {
+		return true
+	}
 	var se *controlStatusError
 	if errors.As(err, &se) {
 		return se.statusCode == http.StatusNotFound || se.statusCode == http.StatusGone
@@ -239,10 +269,17 @@ func (p *peakTracker) current(now time.Time) (last, peak int) {
 }
 
 // CrossPlaneOrchestrator is the core xplane service exposing separated data
-// and admin HTTP handlers.
+// and admin HTTP handlers across both Topology 2 (async gateway + tool_executor)
+// and Topology 1 (direct-sync + in-actor replay + kubectl-ate / session-control).
 type CrossPlaneOrchestrator struct {
-	inferURL          string
-	toolURL           string
+	inferMode         InferMode
+	actorBackend      ActorBackend
+	kvBackend         KVBackend
+	defaultAtespace   string
+	inferPlane        InferencePlane
+	actorPlane        ActorPlane
+	kvPlane           KVPlane
+	replayStore       *replay.Store
 	callbackSecret    string
 	callbackPolicy    *protocol.CallbackPolicy
 	actorDomain       string
@@ -276,10 +313,12 @@ type CrossPlaneOrchestrator struct {
 	frame1Routes     map[string]*frame1Route
 	toolRoutes       map[string]*toolRoute
 	standaloneTimers map[string]context.CancelFunc
+	sessionKVTimers  map[string]*sessionKVTimer
 	hopRing          *latencyRing
 
 	syncMu            sync.Mutex
 	syncWaiters       map[string]*syncRoute
+	detachedActive    int
 	syncDrained       chan struct{}
 	completedSyncSet  map[string]struct{}
 	completedSyncRing []string
@@ -289,7 +328,17 @@ type CrossPlaneOrchestrator struct {
 	inferPeak peakTracker
 	toolPeak  peakTracker
 
+	eventMu      sync.Mutex
+	eventSeq     int64
+	eventRingCap int
+	maxSSESubs   int
+	eventRing    []DecisionEvent
+	eventSubs    map[chan DecisionEvent]struct{}
+	sseStopCh    chan struct{}
+	sseStopOnce  sync.Once
+
 	inferProxied             atomic.Int64
+	directSyncRequests       atomic.Int64
 	syncBridged              atomic.Int64
 	syncStreamed             atomic.Int64
 	toolProxied              atomic.Int64
@@ -299,9 +348,11 @@ type CrossPlaneOrchestrator struct {
 	actorPrewarmsTriggered   atomic.Int64
 	statelessPrewarmsSkipped atomic.Int64
 	roleSuspendsSkipped      atomic.Int64
+	replayHits               atomic.Int64
 	kvOffloadsTriggered      atomic.Int64
 	kvPrefetchesTriggered    atomic.Int64
 	kvWatchdogReOffloads     atomic.Int64
+	responsePlaneBTriggers   atomic.Int64
 	idleTransitions          atomic.Int64
 	sessionsGC               atomic.Int64
 	sessionsUntrackedCap     atomic.Int64
@@ -316,14 +367,31 @@ type CrossPlaneOrchestrator struct {
 // background idle/TTL/GC reconciler. Call BeginDrain + WaitSyncWaiters + Close
 // for graceful shutdown.
 func New(cfg Config) (*CrossPlaneOrchestrator, error) {
-	inferURL := strings.TrimRight(strings.TrimSpace(cfg.InferGatewayURL), "/")
-	toolURL := strings.TrimRight(strings.TrimSpace(cfg.ToolExecutorURL), "/")
-	if err := protocol.ValidateHTTPURL(inferURL); err != nil {
-		return nil, fmt.Errorf("%w: infer_gateway_url: %v", protocol.ErrInvalidConfig, err)
+	if err := cfg.Flags.Validate(); err != nil {
+		return nil, err
 	}
-	if err := protocol.ValidateHTTPURL(toolURL); err != nil {
-		return nil, fmt.Errorf("%w: tool_executor_url: %v", protocol.ErrInvalidConfig, err)
+	inferMode := cfg.InferMode
+	if inferMode == "" {
+		inferMode = InferModeAsyncGateway
 	}
+	if !inferMode.Valid() {
+		return nil, fmt.Errorf("%w: invalid infer_mode %q", protocol.ErrInvalidConfig, cfg.InferMode)
+	}
+	actorBackend := cfg.ActorBackend
+	if actorBackend == "" {
+		actorBackend = ActorBackendToolExecutor
+	}
+	if !actorBackend.Valid() {
+		return nil, fmt.Errorf("%w: invalid actor_backend %q", protocol.ErrInvalidConfig, cfg.ActorBackend)
+	}
+	kvBackend := cfg.KVBackend
+	if kvBackend == "" {
+		kvBackend = KVBackendKVAPI
+	}
+	if !kvBackend.Valid() {
+		return nil, fmt.Errorf("%w: invalid kv_backend %q", protocol.ErrInvalidConfig, cfg.KVBackend)
+	}
+
 	if cfg.TimeScale < 0 {
 		return nil, fmt.Errorf("%w: time_scale must be non-negative", protocol.ErrInvalidConfig)
 	}
@@ -375,6 +443,17 @@ func New(cfg Config) (*CrossPlaneOrchestrator, error) {
 	if cfg.BreakerCooldown <= 0 {
 		cfg.BreakerCooldown = defaultBreakerCooldown
 	}
+	if cfg.MaxBodyBytes <= 0 {
+		cfg.MaxBodyBytes = defaultMaxRequestBodyBytes
+	}
+	eventRingCap := cfg.EventRingCapacity
+	if eventRingCap <= 0 {
+		eventRingCap = defaultEventRingCapacity
+	}
+	maxSSESubs := cfg.MaxSSESubscribers
+	if maxSSESubs <= 0 {
+		maxSSESubs = defaultMaxSSESubscribers
+	}
 
 	nowFn := cfg.Now
 	if nowFn == nil {
@@ -390,10 +469,28 @@ func New(cfg Config) (*CrossPlaneOrchestrator, error) {
 		}
 	}
 
+	replayStore := cfg.ReplayStore
+	if replayStore == nil {
+		var err error
+		replayStore, err = replay.New(replay.Config{
+			MaxEntries: cfg.ReplayMaxEntries,
+			MaxBytes:   cfg.ReplayMaxBytes,
+			TTL:        cfg.ReplayTTL,
+			Now:        nowFn,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("%w: replay_store: %v", protocol.ErrInvalidConfig, err)
+		}
+	}
+
 	httpClient := cfg.HTTPClient
 	if httpClient == nil {
+		httpTimeout := defaultHTTPTimeout
+		if inferMode == InferModeDirectSync && cfg.SyncTimeout+10*time.Second > httpTimeout {
+			httpTimeout = cfg.SyncTimeout + 10*time.Second
+		}
 		httpClient = &http.Client{
-			Timeout: defaultHTTPTimeout,
+			Timeout: httpTimeout,
 			Transport: &http.Transport{
 				MaxIdleConns:        128,
 				MaxIdleConnsPerHost: 128,
@@ -436,14 +533,13 @@ func New(cfg Config) (*CrossPlaneOrchestrator, error) {
 		Now:              nowFn,
 	})
 
-	if cfg.MaxBodyBytes <= 0 {
-		cfg.MaxBodyBytes = defaultMaxRequestBodyBytes
-	}
-
 	ctx, cancel := context.WithCancel(context.Background())
 	o := &CrossPlaneOrchestrator{
-		inferURL:          inferURL,
-		toolURL:           toolURL,
+		inferMode:         inferMode,
+		actorBackend:      actorBackend,
+		kvBackend:         kvBackend,
+		defaultAtespace:   strings.TrimSpace(cfg.Atespace),
+		replayStore:       replayStore,
 		selfURL:           strings.TrimRight(strings.TrimSpace(cfg.SelfBaseURL), "/"),
 		callbackSecret:    strings.TrimSpace(cfg.CallbackSecret),
 		callbackPolicy:    cbPolicy,
@@ -469,12 +565,31 @@ func New(cfg Config) (*CrossPlaneOrchestrator, error) {
 		frame1Routes:      make(map[string]*frame1Route),
 		toolRoutes:        make(map[string]*toolRoute),
 		standaloneTimers:  make(map[string]context.CancelFunc),
+		sessionKVTimers:   make(map[string]*sessionKVTimer),
 		hopRing:           newLatencyRing(cfg.HopRingCapacity),
 		syncWaiters:       make(map[string]*syncRoute),
 		completedSyncSet:  make(map[string]struct{}, completedSyncCacheCap),
 		completedSyncRing: make([]string, completedSyncCacheCap),
 		inferPeak:         peakTracker{window: defaultPeakWindow},
 		toolPeak:          peakTracker{window: defaultPeakWindow},
+		eventRingCap:      eventRingCap,
+		maxSSESubs:        maxSSESubs,
+		eventSubs:         make(map[chan DecisionEvent]struct{}),
+		sseStopCh:         make(chan struct{}),
+	}
+
+	ctrlHelper := controlHTTPHelper{
+		client:  controlClient,
+		timeout: cfg.ControlTimeout,
+		onFailOpen: func() {
+			o.controlErrorsFailOpen.Add(1)
+		},
+	}
+
+	if err := o.initPlanes(cfg, ctrlHelper); err != nil {
+		cancel()
+		eng.Close()
+		return nil, err
 	}
 
 	o.dataHandler = http.HandlerFunc(o.serveData)
@@ -484,6 +599,107 @@ func New(cfg Config) (*CrossPlaneOrchestrator, error) {
 	go o.runReconciler()
 
 	return o, nil
+}
+
+func (o *CrossPlaneOrchestrator) initPlanes(cfg Config, ctrl controlHTTPHelper) error {
+	if cfg.InferPlane != nil {
+		o.inferPlane = cfg.InferPlane
+	} else {
+		switch o.inferMode {
+		case InferModeAsyncGateway:
+			p, err := NewHTTPAsyncInferencePlane(cfg.InferGatewayURL, o.httpClient, o.maxBodyBytes, o.inferBreaker, ctrl)
+			if err != nil {
+				return err
+			}
+			o.inferPlane = p
+		case InferModeDirectSync:
+			p, err := NewDirectSyncInferencePlane(DirectSyncInferenceConfig{
+				UpstreamURL:     cfg.InferGatewayURL,
+				RouterPluginURL: cfg.RouterPluginURL,
+				HTTPClient:      o.httpClient,
+				ControlClient:   o.controlClient,
+				MaxBodyBytes:    o.maxBodyBytes,
+				Breaker:         o.inferBreaker,
+				ControlHelper:   ctrl,
+			})
+			if err != nil {
+				return err
+			}
+			o.inferPlane = p
+		}
+	}
+
+	if cfg.ActorPlane != nil {
+		o.actorPlane = cfg.ActorPlane
+	} else {
+		switch o.actorBackend {
+		case ActorBackendToolExecutor:
+			p, err := NewHTTPToolExecutorActorPlane(cfg.ToolExecutorURL, o.httpClient, o.maxBodyBytes, o.toolBreaker, ctrl)
+			if err != nil {
+				return err
+			}
+			o.actorPlane = p
+		case ActorBackendKubectlATE:
+			p, err := NewKubectlATEActorPlane(KubectlATEConfig{
+				Atespace:        cfg.Atespace,
+				KubectlPath:     cfg.KubectlPath,
+				Endpoint:        cfg.ATEEndpoint,
+				TokenFile:       cfg.ATETokenFile,
+				WakeURLTemplate: cfg.WakeURLTemplate,
+				HTTPClient:      o.controlClient,
+				RunCmd:          cfg.CommandRunner,
+				Breaker:         o.toolBreaker,
+				OnFailOpen:      ctrl.onFailOpen,
+				Timeout:         o.controlTimeout,
+			})
+			if err != nil {
+				return err
+			}
+			o.actorPlane = p
+		case ActorBackendATEAPIHTTP:
+			baseURL := strings.TrimSpace(cfg.ATEEndpoint)
+			if baseURL == "" {
+				baseURL = strings.TrimSpace(cfg.ToolExecutorURL)
+			}
+			p, err := NewATEAPIHTTPActorPlane(ATEAPIHTTPConfig{
+				BaseURL:         baseURL,
+				Atespace:        cfg.Atespace,
+				TokenFile:       cfg.ATETokenFile,
+				WakeURLTemplate: cfg.WakeURLTemplate,
+				HTTPClient:      o.controlClient,
+				Breaker:         o.toolBreaker,
+				ControlHelper:   ctrl,
+			})
+			if err != nil {
+				return err
+			}
+			o.actorPlane = p
+		}
+	}
+
+	if cfg.KVPlane != nil {
+		o.kvPlane = cfg.KVPlane
+	} else {
+		switch o.kvBackend {
+		case KVBackendKVAPI:
+			p, err := NewHTTPKVPlane(cfg.InferGatewayURL, o.inferBreaker, ctrl)
+			if err != nil {
+				return err
+			}
+			o.kvPlane = p
+		case KVBackendSessionControl:
+			scURL := strings.TrimSpace(cfg.SessionControlURL)
+			if scURL == "" {
+				scURL = strings.TrimSpace(cfg.InferGatewayURL)
+			}
+			p, err := NewSessionControlKVPlane(scURL, cfg.Atespace, o.controlClient, o.inferBreaker, ctrl)
+			if err != nil {
+				return err
+			}
+			o.kvPlane = p
+		}
+	}
+	return nil
 }
 
 // SetSelfBaseURL sets the externally reachable callback base URL for this
@@ -512,18 +728,41 @@ func (o *CrossPlaneOrchestrator) AdminHandler() http.Handler {
 }
 
 // BeginDrain transitions xplane into draining mode: /readyz immediately returns
-// 503 and new client intake routes return 503, while callback endpoints stay
-// open so in-flight bridged requests can complete gracefully.
+// 503, new client intake routes return 503, and open admin SSE streams close
+// immediately so adminSrv.Shutdown returns promptly while callback endpoints
+// stay open for in-flight sync waiters and detached replays to finish.
 func (o *CrossPlaneOrchestrator) BeginDrain() {
 	o.draining.Store(true)
+	o.sseStopOnce.Do(func() {
+		close(o.sseStopCh)
+	})
 }
 
-// WaitSyncWaiters blocks until all in-flight synchronous bridged requests have
-// finished or ctx expires.
+func (o *CrossPlaneOrchestrator) trackDetachedStart() {
+	o.syncMu.Lock()
+	o.detachedActive++
+	o.syncMu.Unlock()
+}
+
+func (o *CrossPlaneOrchestrator) trackDetachedDone() {
+	o.syncMu.Lock()
+	if o.detachedActive > 0 {
+		o.detachedActive--
+	}
+	if len(o.syncWaiters) == 0 && o.detachedActive == 0 && o.syncDrained != nil {
+		close(o.syncDrained)
+		o.syncDrained = nil
+	}
+	o.syncMu.Unlock()
+}
+
+// WaitSyncWaiters blocks until all in-flight synchronous bridged requests AND
+// Topology 1 detached replay goroutines have finished (and resumed suspended
+// actors) or ctx expires.
 func (o *CrossPlaneOrchestrator) WaitSyncWaiters(ctx context.Context) error {
 	for {
 		o.syncMu.Lock()
-		if len(o.syncWaiters) == 0 {
+		if len(o.syncWaiters) == 0 && o.detachedActive == 0 {
 			o.syncMu.Unlock()
 			return nil
 		}
@@ -541,12 +780,26 @@ func (o *CrossPlaneOrchestrator) WaitSyncWaiters(ctx context.Context) error {
 	}
 }
 
-// Close cancels background reconcilers and timers, closes the policy engine,
-// and waits for all background goroutines to drain.
+// Close best-effort wakes any replay-suspended actors (bounded by 2s), cancels
+// background reconcilers and timers, closes the policy engine, and waits for
+// all background goroutines to drain.
 func (o *CrossPlaneOrchestrator) Close() {
-	o.draining.Store(true)
+	o.BeginDrain()
 	if !o.closed.CompareAndSwap(false, true) {
 		return
+	}
+	if stranded := o.engine.ReplaySuspendedSessions(); len(stranded) > 0 {
+		wakeCtx, wakeCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		var wakeWG sync.WaitGroup
+		for _, item := range stranded {
+			wakeWG.Add(1)
+			go func(s policy.ReplaySuspendedActor) {
+				defer wakeWG.Done()
+				o.bestEffortResume(wakeCtx, s.SessionID, s.ActorID, "shutdown_wake", 0, "")
+			}(item)
+		}
+		wakeWG.Wait()
+		wakeCancel()
 	}
 	o.cancel()
 	o.engine.Close()
@@ -562,6 +815,10 @@ func (o *CrossPlaneOrchestrator) Close() {
 		fn()
 		delete(o.standaloneTimers, id)
 	}
+	for sid, entry := range o.sessionKVTimers {
+		entry.cancel()
+		delete(o.sessionKVTimers, sid)
+	}
 	o.routeMu.Unlock()
 
 	o.bgWG.Wait()
@@ -575,6 +832,7 @@ func (o *CrossPlaneOrchestrator) Metrics() Metrics {
 
 	return Metrics{
 		InferRequestsProxied:     o.inferProxied.Load(),
+		DirectSyncRequests:       o.directSyncRequests.Load(),
 		SyncRequestsBridged:      o.syncBridged.Load(),
 		SyncRequestsStreamed:     o.syncStreamed.Load(),
 		ToolRequestsProxied:      o.toolProxied.Load(),
@@ -584,9 +842,12 @@ func (o *CrossPlaneOrchestrator) Metrics() Metrics {
 		ActorPrewarmsTriggered:   o.actorPrewarmsTriggered.Load(),
 		StatelessPrewarmsSkipped: o.statelessPrewarmsSkipped.Load(),
 		RoleSuspendsSkipped:      o.roleSuspendsSkipped.Load(),
+		ReplayHits:               o.replayHits.Load(),
+		ReplayEntries:            o.replayStore.Size(),
 		KVOffloadsTriggered:      o.kvOffloadsTriggered.Load(),
 		KVPrefetchesTriggered:    o.kvPrefetchesTriggered.Load(),
 		KVWatchdogReOffloads:     o.kvWatchdogReOffloads.Load(),
+		ResponsePlaneBTriggers:   o.responsePlaneBTriggers.Load(),
 		IdleTransitions:          o.idleTransitions.Load(),
 		SessionsGarbageCollected: o.sessionsGC.Load(),
 		SessionsUntrackedCap:     o.sessionsUntrackedCap.Load(),
@@ -617,6 +878,7 @@ func (o *CrossPlaneOrchestrator) PendingCallbackCounts() (inferCount, frame1Coun
 func (o *CrossPlaneOrchestrator) ReconcileNow(ctx context.Context) {
 	now := o.now()
 	o.evictStaleCallbacks(now)
+	o.replayStore.EvictExpired()
 	o.sweepIdleSessions(ctx, now)
 	if removed := o.engine.GCExpiredSessions(now); removed > 0 {
 		o.sessionsGC.Add(int64(removed))
@@ -720,12 +982,10 @@ func (o *CrossPlaneOrchestrator) sweepIdleSessions(ctx context.Context, now time
 				o.idleTransitions.Add(1)
 
 				if claim.ShouldSuspendActor {
-					payload, _ := json.Marshal(protocol.ActorActionRequest{
+					err := o.actorPlane.SuspendActor(ctx, claim.ActorID, protocol.ActorActionRequest{
 						SessionID: claim.SessionID,
 						Reason:    "idle_reconciler",
 					})
-					target := o.toolURL + "/v1/actors/" + url.PathEscape(claim.ActorID) + "/suspend"
-					err := o.postControlJSON(ctx, o.toolBreaker, target, payload)
 					outcome := policy.SuspendTransientError
 					if err == nil {
 						outcome = policy.SuspendSucceeded
@@ -746,11 +1006,18 @@ func (o *CrossPlaneOrchestrator) sweepIdleSessions(ctx context.Context, now time
 						Reason:     "idle_reconciler",
 						Timestamp:  o.now(),
 					}
-					if err := o.postKVHint(ctx, claim.SessionID, "offload", hint); err == nil {
+					if err := o.kvPlane.OffloadKV(ctx, claim.SessionID, hint); err == nil {
 						o.kvOffloadsTriggered.Add(1)
 						o.engine.MarkKVTier(claim.SessionID, protocol.KVTierG3)
 					}
 				}
+				o.emitEvent(DecisionEvent{
+					Type:      "idle_sleep",
+					Plane:     "session",
+					SessionID: claim.SessionID,
+					ActorID:   claim.ActorID,
+					Summary:   fmt.Sprintf("Idle sweep slept session %s (suspend=%v offload_kv=%v)", claim.SessionID, claim.ShouldSuspendActor, claim.ShouldOffloadKV),
+				})
 			}
 		}()
 	}
@@ -802,6 +1069,12 @@ func (o *CrossPlaneOrchestrator) serveAdmin(w http.ResponseWriter, r *http.Reque
 		o.handleHealthz(w)
 	case path == "/readyz" && r.Method == http.MethodGet:
 		o.handleReadyz(w)
+	case path == "/v1alpha/config" && r.Method == http.MethodGet:
+		o.handleGetConfig(w)
+	case path == "/v1alpha/config" && r.Method == http.MethodPost:
+		o.handlePostConfig(w, r)
+	case path == "/v1alpha/events" && r.Method == http.MethodGet:
+		o.handleEventsSSE(w, r)
 	case path == "/v1alpha/metrics" && r.Method == http.MethodGet:
 		writeJSON(w, http.StatusOK, o.Metrics())
 	case path == "/v1alpha/signals" && r.Method == http.MethodGet:
@@ -856,6 +1129,9 @@ func (o *CrossPlaneOrchestrator) validateActorBoundary(r *http.Request, sessionI
 	}
 
 	actorID := strings.TrimSpace(bodyActorID)
+	if actorID == "" {
+		actorID = strings.TrimSpace(r.Header.Get(protocol.HeaderActorName))
+	}
 	if actorID == "" {
 		// Host subdomain fallback (<actor>.<atespace>.<actorDomain>) is strictly
 		// gated behind --actor-domain and skipped for admin-bound sessions so
@@ -1035,16 +1311,21 @@ func (o *CrossPlaneOrchestrator) handleInferProxy(w http.ResponseWriter, r *http
 	}
 
 	upstreamStart := time.Now()
-	status, hdrs, respBody, err := o.postUpstream(r.Context(), o.inferURL+"/v1/inference/background", fwdBody, r.Header, req.SessionID, resolvedActor)
+	upResp, err := o.inferPlane.SubmitAsync(r.Context(), fwdBody, r.Header, req.SessionID, resolvedActor)
 	upstreamDur := time.Since(upstreamStart)
 	if err != nil {
 		o.cleanupInferRoutes(inferRouteID, frame1RouteID)
 		if !beginRes.Untracked {
 			o.engine.EndLLMRequest(req.SessionID, "", nil)
 		}
-		writeJSONError(w, http.StatusBadGateway, err.Error())
+		code := http.StatusBadGateway
+		if errors.Is(err, ErrUnsupportedOperation) {
+			code = http.StatusNotImplemented
+		}
+		writeJSONError(w, code, err.Error())
 		return
 	}
+	status, hdrs, respBody := upResp.StatusCode, upResp.Headers, upResp.Body
 
 	if status == http.StatusAccepted {
 		o.observeInferHeaders(hdrs)
@@ -1090,13 +1371,11 @@ func (o *CrossPlaneOrchestrator) handleSyncInfer(w http.ResponseWriter, r *http.
 		return
 	}
 
-	selfBase := o.getSelfBaseURL()
-	if err := protocol.ValidateHTTPURL(selfBase); err != nil {
-		writeJSONError(w, http.StatusServiceUnavailable, fmt.Sprintf("%s: self_base_url required for sync-to-async bridge", protocol.ErrInvalidConfig))
+	sessionID := resolveSyncSessionID(syncReq, extractHeaderSessionID(r))
+	if sessionID == "" {
+		writeJSONError(w, http.StatusBadRequest, protocol.ErrEmptySessionID.Error())
 		return
 	}
-
-	sessionID := resolveSyncSessionID(syncReq, extractHeaderSessionID(r))
 	bodyActorID := strings.TrimSpace(syncReq.ActorID)
 	if bodyActorID == "" && syncReq.Metadata != nil {
 		bodyActorID = strings.TrimSpace(syncReq.Metadata["actor_id"])
@@ -1109,6 +1388,82 @@ func (o *CrossPlaneOrchestrator) handleSyncInfer(w http.ResponseWriter, r *http.
 	role, err := extractHeaderRole(r, syncReq.ActorRole)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	callID := strings.TrimSpace(r.Header.Get(protocol.HeaderAgentCallID))
+	hasCallID := callID != ""
+
+	// Resolve effective atespace from bound session or request actor so replay
+	// keys are strictly isolated across sessions, tenants, call IDs, and bodies.
+	effectiveActorForScope := actorID
+	if effectiveActorForScope == "" {
+		effectiveActorForScope = o.engine.LookupActor(sessionID)
+	}
+	replayAtespace := resolveReplayAtespace(effectiveActorForScope, o.defaultAtespace)
+	replayKey := ""
+	if hasCallID {
+		replayKey = replay.ScopeKey(sessionID, replayAtespace, callID, rawBody)
+	}
+
+	// Idempotent X-Agent-Call-Id replay check (active when --in-actor-replay=true).
+	flags := o.engine.Flags()
+	replayOwned := false
+	replaySettled := false
+	if flags.InActorReplay && hasCallID {
+		claim, claimErr := o.replayStore.ClaimOrWait(r.Context(), replayKey)
+		if claimErr != nil {
+			switch {
+			case errors.Is(claimErr, replay.ErrStoreFull):
+				writeJSONError(w, http.StatusServiceUnavailable, claimErr.Error())
+			case errors.Is(claimErr, replay.ErrCallReleased):
+				code := claim.Response.StatusCode
+				if code < 400 || code > 599 {
+					code = http.StatusServiceUnavailable
+				}
+				msg := claim.Response.ErrorMsg
+				if msg == "" {
+					msg = claimErr.Error()
+				}
+				writeJSONError(w, code, msg)
+			case errors.Is(claimErr, context.DeadlineExceeded), errors.Is(claimErr, context.Canceled):
+				writeJSONError(w, http.StatusGatewayTimeout, claimErr.Error())
+			default:
+				writeJSONError(w, http.StatusBadRequest, claimErr.Error())
+			}
+			return
+		}
+		if !claim.Owned {
+			o.replayHits.Add(1)
+			o.emitEvent(DecisionEvent{
+				Type:      "replay_hit",
+				Plane:     "plane_a",
+				SessionID: sessionID,
+				ActorID:   effectiveActorForScope,
+				CallID:    callID,
+				Summary:   fmt.Sprintf("Served cached replay response for %s with 0 duplicate LLM calls", callID),
+				Details:   map[string]any{"status": claim.Status, "http_status": claim.Response.StatusCode},
+			})
+			writeReplayResponse(w, responseObject, syncReq.Stream, sessionID, callID, claim)
+			return
+		}
+		replayOwned = true
+		defer func() {
+			if replayOwned && !replaySettled {
+				// Release without negative caching on validation error or client disconnect.
+				o.replayStore.Release(replayKey, 0, "request aborted before upstream settlement", replay.ErrCallReleased)
+			}
+		}()
+	}
+
+	if o.inferPlane.IsDirectSync() {
+		o.handleDirectSyncInfer(w, r, hopStart, responseObject, syncReq, rawBody, sessionID, actorID, role, callID, replayKey, flags, replayOwned, &replaySettled)
+		return
+	}
+
+	selfBase := o.getSelfBaseURL()
+	if err := protocol.ValidateHTTPURL(selfBase); err != nil {
+		writeJSONError(w, http.StatusServiceUnavailable, fmt.Sprintf("%s: self_base_url required for sync-to-async bridge", protocol.ErrInvalidConfig))
 		return
 	}
 
@@ -1144,20 +1499,30 @@ func (o *CrossPlaneOrchestrator) handleSyncInfer(w http.ResponseWriter, r *http.
 		frame1CB = selfBase + "/v1/callbacks/frame1?route_id=" + frame1RouteID + "&token=" + frame1Token
 		asyncReq.Frame1CallbackURL = frame1CB
 	}
+
+	detachedAsync := false
 	defer func() {
-		if frame1RouteID != "" {
+		if !detachedAsync && frame1RouteID != "" {
 			o.routeMu.Lock()
 			delete(o.frame1Routes, frame1RouteID)
 			o.routeMu.Unlock()
 		}
 	}()
 
+	endCalled := false
 	finishReason := ""
+	endLLM := func(fr string) {
+		if endCalled || beginRes.Untracked || detachedAsync {
+			return
+		}
+		endCalled = true
+		o.engine.EndLLMRequest(asyncReq.SessionID, fr, func(aID string, done chan struct{}) {
+			o.executeStopGraceSuspend(asyncReq.SessionID, aID, done, asyncReq.TurnIndex)
+		})
+	}
 	if !beginRes.Untracked {
 		defer func() {
-			o.engine.EndLLMRequest(asyncReq.SessionID, finishReason, func(aID string, done chan struct{}) {
-				o.executeStopGraceSuspend(asyncReq.SessionID, aID, done, asyncReq.TurnIndex)
-			})
+			endLLM(finishReason)
 		}()
 	}
 
@@ -1167,12 +1532,19 @@ func (o *CrossPlaneOrchestrator) handleSyncInfer(w http.ResponseWriter, r *http.
 	}
 	if beginRes.Untracked {
 		o.sessionsUntrackedCap.Add(1)
-	} else if beginRes.ShouldKVPrewarm {
-		o.triggerKVPrefetchAsync(asyncReq.SessionID, asyncReq.TurnIndex, "sync_open_kv_prewarm")
+	} else {
+		o.cancelSessionKVTimer(asyncReq.SessionID)
+		if beginRes.ShouldKVPrewarm || o.engine.NeedsKVPrefetch(asyncReq.SessionID) {
+			o.triggerKVPrefetchAsync(asyncReq.SessionID, asyncReq.TurnIndex, "sync_open_kv_prewarm")
+		}
 	}
 
 	waitCh := o.registerSyncWaiter(serverReqID, syncToken, asyncReq.SessionID)
-	defer o.unregisterSyncWaiter(serverReqID)
+	defer func() {
+		if !detachedAsync {
+			o.unregisterSyncWaiter(serverReqID)
+		}
+	}()
 
 	fwdBody, err := json.Marshal(asyncReq)
 	if err != nil {
@@ -1181,13 +1553,28 @@ func (o *CrossPlaneOrchestrator) handleSyncInfer(w http.ResponseWriter, r *http.
 	}
 
 	upstreamStart := time.Now()
-	status, hdrs, respBody, err := o.postUpstream(r.Context(), o.inferURL+"/v1/inference/background", fwdBody, r.Header, asyncReq.SessionID, asyncReq.ActorID)
+	upResp, err := o.inferPlane.SubmitAsync(r.Context(), fwdBody, r.Header, asyncReq.SessionID, asyncReq.ActorID)
 	upstreamDur := time.Since(upstreamStart)
 	if err != nil {
 		writeJSONError(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	status, hdrs, respBody := upResp.StatusCode, upResp.Headers, upResp.Body
 	if status != http.StatusAccepted {
+		if replayOwned {
+			if isCacheableReplayStatus(status) {
+				_ = o.replayStore.Complete(replayKey, replay.StoredResponse{
+					StatusCode:  status,
+					ContentType: hdrs.Get("Content-Type"),
+					Headers:     hdrs,
+					Body:        respBody,
+					CompletedAt: o.now(),
+				})
+			} else {
+				o.replayStore.Release(replayKey, status, strings.TrimSpace(string(respBody)), replay.ErrCallReleased)
+			}
+			replaySettled = true
+		}
 		copySafeResponseHeaders(w.Header(), hdrs)
 		w.WriteHeader(status)
 		_, _ = w.Write(respBody)
@@ -1196,10 +1583,141 @@ func (o *CrossPlaneOrchestrator) handleSyncInfer(w http.ResponseWriter, r *http.
 
 	o.observeInferHeaders(hdrs)
 	waitEstHeader := hdrs.Get(protocol.HeaderLLMWaitEstimateMs)
-	if !beginRes.Untracked {
-		if estMs, ok := protocol.ParseNonNegativeFloat(waitEstHeader); ok {
-			o.maybeSuspendOnLLMWait(asyncReq.SessionID, beginRes.Epoch, estMs, asyncReq.TurnIndex)
+	estLLMMs, hasEst := protocol.ParseNonNegativeFloat(waitEstHeader)
+
+	var suspendDec policy.SuspendDecision
+	if !beginRes.Untracked && hasEst {
+		suspendDec = o.engine.OnLLMAcceptedWithCallID(asyncReq.SessionID, beginRes.Epoch, estLLMMs, replayOwned)
+		if suspendDec.SkippedRole {
+			o.roleSuspendsSkipped.Add(1)
 		}
+	}
+
+	// DetachAndReplay over async-gateway when InActorReplay + replayOwned + O1 suspend.
+	if flags.InActorReplay && replayOwned && suspendDec.ShouldSuspend {
+		detachedAsync = true
+		replaySettled = true
+		upstreamDone := make(chan struct{})
+		inlineCh := make(chan protocol.AsyncResult, 1)
+		inlineErrCh := make(chan int, 1)
+
+		o.trackDetachedStart()
+		o.bgWG.Add(1)
+		go func() {
+			defer o.bgWG.Done()
+			defer o.trackDetachedDone()
+			defer o.unregisterSyncWaiter(serverReqID)
+			defer func() {
+				if frame1RouteID != "" {
+					o.routeMu.Lock()
+					delete(o.frame1Routes, frame1RouteID)
+					o.routeMu.Unlock()
+				}
+			}()
+
+			syncTimer := time.NewTimer(o.syncTimeout)
+			defer syncTimer.Stop()
+
+			var res protocol.AsyncResult
+			select {
+			case res = <-waitCh:
+				close(upstreamDone)
+			case <-syncTimer.C:
+				close(upstreamDone)
+				o.replayStore.Release(replayKey, http.StatusGatewayTimeout, protocol.ErrSyncTimeout.Error(), replay.ErrCallReleased)
+				inlineErrCh <- http.StatusGatewayTimeout
+				o.engine.EndLLMRequest(asyncReq.SessionID, "", nil)
+				o.triggerActorPrewarm(o.ctx, asyncReq.SessionID, true, "upstream_timeout", asyncReq.TurnIndex, callID)
+				return
+			case <-o.ctx.Done():
+				close(upstreamDone)
+				o.replayStore.Release(replayKey, http.StatusServiceUnavailable, protocol.ErrServiceClosed.Error(), replay.ErrCallReleased)
+				inlineErrCh <- http.StatusServiceUnavailable
+				o.engine.EndLLMRequest(asyncReq.SessionID, "", nil)
+				return
+			}
+
+			httpStatus := mapAsyncStatusCode(res)
+			resHdrs := stringMapToHeader(res.Headers)
+			if resHdrs == nil {
+				resHdrs = make(http.Header)
+			}
+			if waitEstHeader != "" {
+				resHdrs.Set(protocol.HeaderLLMWaitEstimateMs, waitEstHeader)
+			}
+			if qHdr := hdrs.Get(protocol.HeaderLLMQueueDepth); qHdr != "" {
+				resHdrs.Set(protocol.HeaderLLMQueueDepth, qHdr)
+			}
+			if isCacheableReplayStatus(httpStatus) {
+				_ = o.replayStore.Complete(replayKey, replay.StoredResponse{
+					StatusCode:  httpStatus,
+					ContentType: res.ContentType,
+					Headers:     resHdrs,
+					Body:        res.RawBody,
+					CompletedAt: o.now(),
+				})
+			} else {
+				o.replayStore.Release(replayKey, httpStatus, res.ErrorMessage, replay.ErrCallReleased)
+			}
+			inlineCh <- res
+
+			fr := inferFinishReason(res)
+			if res.KVTierAfter.Valid() {
+				o.engine.MarkKVTier(asyncReq.SessionID, res.KVTierAfter)
+			}
+			o.engine.EndLLMRequest(asyncReq.SessionID, fr, func(aID string, done chan struct{}) {
+				o.executeStopGraceSuspend(asyncReq.SessionID, aID, done, asyncReq.TurnIndex)
+			})
+			o.maybeTriggerResponsePlaneB(asyncReq.SessionID, beginRes.Epoch, asyncReq.TurnIndex, resHdrs, ResponseCompleteHints{})
+			o.triggerActorPrewarm(o.ctx, asyncReq.SessionID, true, "demand_wake_on_complete", asyncReq.TurnIndex, callID)
+		}()
+
+		suspendErr := o.executeSuspendSync(o.ctx, asyncReq.SessionID, suspendDec.ActorID, suspendDec.Done, "in_actor_replay_suspend", asyncReq.TurnIndex, callID, estLLMMs)
+		if suspendErr != nil {
+			// SuspendActor failed: keep client waiting inline instead of emitting 503.
+			select {
+			case code := <-inlineErrCh:
+				writeJSONError(w, code, http.StatusText(code))
+				return
+			case res := <-inlineCh:
+				o.writeAsyncBridgedResponse(w, responseObject, syncReq.Stream, asyncReq.SessionID, callID, hasCallID, waitEstHeader, hdrs.Get(protocol.HeaderLLMQueueDepth), res)
+				return
+			case <-r.Context().Done():
+				writeJSONError(w, http.StatusGatewayTimeout, r.Context().Err().Error())
+				return
+			case <-o.ctx.Done():
+				writeJSONError(w, http.StatusServiceUnavailable, protocol.ErrServiceClosed.Error())
+				return
+			}
+		}
+
+		if suspendDec.PrewarmMode == protocol.PrewarmModeOpenLoopTimer {
+			o.armOpenLoopPrewarmTimer(asyncReq.SessionID, true, suspendDec.PrewarmDelayMs, asyncReq.TurnIndex, callID, upstreamDone)
+		}
+
+		o.recordHopSample(proxyOnlyDurationMs(time.Since(hopStart), upstreamDur))
+		extraHdrs := map[string]string{}
+		if waitEstHeader != "" {
+			extraHdrs[protocol.HeaderLLMWaitEstimateMs] = waitEstHeader
+		}
+		writeSuspended503(w, asyncReq.SessionID, callID, suspendDec.ActorID, estLLMMs, suspendDec.PrewarmMode, suspendDec.PrewarmDelayMs, extraHdrs)
+		return
+	}
+
+	upstreamDone := make(chan struct{})
+	bgSuspended := suspendDec.ShouldSuspend && suspendDec.ActorRole != protocol.ActorRoleInActorAgent
+	if suspendDec.ShouldSuspend && !bgSuspended {
+		o.engine.CompleteSuspend(asyncReq.SessionID, suspendDec.ActorID, suspendDec.Done, false)
+	}
+	if bgSuspended {
+		o.bgWG.Add(1)
+		go func() {
+			defer o.bgWG.Done()
+			err := o.executeSuspendSync(o.ctx, asyncReq.SessionID, suspendDec.ActorID, suspendDec.Done, "xplane_llm_wait_202", asyncReq.TurnIndex, callID, estLLMMs)
+			if err == nil && suspendDec.PrewarmMode == protocol.PrewarmModeOpenLoopTimer {
+				o.armOpenLoopPrewarmTimer(asyncReq.SessionID, replayOwned, suspendDec.PrewarmDelayMs, asyncReq.TurnIndex, callID, upstreamDone)
+			}
+		}()
 	}
 
 	o.recordHopSample(proxyOnlyDurationMs(time.Since(hopStart), upstreamDur))
@@ -1211,31 +1729,84 @@ func (o *CrossPlaneOrchestrator) handleSyncInfer(w http.ResponseWriter, r *http.
 	var res protocol.AsyncResult
 	select {
 	case res = <-waitCh:
+		close(upstreamDone)
 	case <-syncTimer.C:
+		close(upstreamDone)
+		if replayOwned {
+			o.replayStore.Release(replayKey, http.StatusGatewayTimeout, protocol.ErrSyncTimeout.Error(), replay.ErrCallReleased)
+			replaySettled = true
+		}
 		writeJSONError(w, http.StatusGatewayTimeout, protocol.ErrSyncTimeout.Error())
 		return
 	case <-r.Context().Done():
+		close(upstreamDone)
 		writeJSONError(w, http.StatusGatewayTimeout, r.Context().Err().Error())
 		return
 	case <-o.ctx.Done():
+		close(upstreamDone)
+		if replayOwned {
+			o.replayStore.Release(replayKey, http.StatusServiceUnavailable, protocol.ErrServiceClosed.Error(), replay.ErrCallReleased)
+			replaySettled = true
+		}
 		writeJSONError(w, http.StatusServiceUnavailable, protocol.ErrServiceClosed.Error())
 		return
 	}
 
-	finishReason = inferFinishReason(res)
-	if !beginRes.Untracked && res.KVTierAfter.Valid() {
-		o.engine.MarkKVTier(asyncReq.SessionID, res.KVTierAfter)
+	if bgSuspended && (suspendDec.PrewarmMode == protocol.PrewarmModeDemandWake || suspendDec.PrewarmMode == protocol.PrewarmModeOpenLoopTimer) {
+		o.triggerActorPrewarm(o.ctx, asyncReq.SessionID, replayOwned, "demand_wake_on_complete", asyncReq.TurnIndex, callID)
 	}
 
-	w.Header().Set(protocol.HeaderSessionID, asyncReq.SessionID)
-	if waitEstHeader != "" {
-		w.Header().Set(protocol.HeaderLLMWaitEstimateMs, waitEstHeader)
-	}
-	if qHdr := hdrs.Get(protocol.HeaderLLMQueueDepth); qHdr != "" {
-		w.Header().Set(protocol.HeaderLLMQueueDepth, qHdr)
+	finishReason = inferFinishReason(res)
+	endLLM(finishReason)
+	if !beginRes.Untracked {
+		if res.KVTierAfter.Valid() {
+			o.engine.MarkKVTier(asyncReq.SessionID, res.KVTierAfter)
+		}
+		o.maybeTriggerResponsePlaneB(asyncReq.SessionID, beginRes.Epoch, asyncReq.TurnIndex, stringMapToHeader(res.Headers), ResponseCompleteHints{})
 	}
 
 	httpStatus := mapAsyncStatusCode(res)
+	if replayOwned {
+		resHdrs := stringMapToHeader(res.Headers)
+		if isCacheableReplayStatus(httpStatus) {
+			_ = o.replayStore.Complete(replayKey, replay.StoredResponse{
+				StatusCode:  httpStatus,
+				ContentType: res.ContentType,
+				Headers:     resHdrs,
+				Body:        res.RawBody,
+				CompletedAt: o.now(),
+			})
+		} else {
+			o.replayStore.Release(replayKey, httpStatus, res.ErrorMessage, replay.ErrCallReleased)
+		}
+		replaySettled = true
+	}
+
+	o.writeAsyncBridgedResponse(w, responseObject, syncReq.Stream, asyncReq.SessionID, callID, hasCallID, waitEstHeader, hdrs.Get(protocol.HeaderLLMQueueDepth), res)
+}
+
+func (o *CrossPlaneOrchestrator) writeAsyncBridgedResponse(
+	w http.ResponseWriter,
+	responseObject string,
+	stream bool,
+	sessionID, callID string,
+	hasCallID bool,
+	waitEstHeader, queueDepthHeader string,
+	res protocol.AsyncResult,
+) {
+	httpStatus := mapAsyncStatusCode(res)
+	w.Header().Set(protocol.HeaderSessionID, sessionID)
+	if hasCallID {
+		w.Header().Set(protocol.HeaderAgentCallID, callID)
+		w.Header().Set(protocol.HeaderCPOReplayHit, "false")
+	}
+	if waitEstHeader != "" {
+		w.Header().Set(protocol.HeaderLLMWaitEstimateMs, waitEstHeader)
+	}
+	if queueDepthHeader != "" {
+		w.Header().Set(protocol.HeaderLLMQueueDepth, queueDepthHeader)
+	}
+
 	if httpStatus >= 400 {
 		w.Header().Set(protocol.HeaderBridgeMode, "sync-to-async")
 		if len(res.RawBody) > 0 {
@@ -1262,10 +1833,9 @@ func (o *CrossPlaneOrchestrator) handleSyncInfer(w http.ResponseWriter, r *http.
 		return
 	}
 
-	// Copy any non-hop-by-hop headers carried by the async result.
 	copySafeStringHeaders(w.Header(), res.Headers)
 
-	if syncReq.Stream {
+	if stream {
 		w.Header().Set(protocol.HeaderBridgeMode, "sync-to-async-buffered-sse")
 		if isAlreadySSE(res.ContentType, res.RawBody) {
 			w.Header().Set("Content-Type", "text/event-stream")
@@ -1823,15 +2393,20 @@ func (o *CrossPlaneOrchestrator) handleToolProxy(w http.ResponseWriter, r *http.
 	}
 
 	upstreamStart := time.Now()
-	status, hdrs, respBody, err := o.postUpstream(r.Context(), o.toolURL+"/v1/tools/execute", fwdBody, r.Header, req.SessionID, resolvedActor)
+	upResp, err := o.actorPlane.SubmitTool(r.Context(), fwdBody, r.Header, req.SessionID, resolvedActor)
 	upstreamDur := time.Since(upstreamStart)
 	if err != nil {
 		if !acq.Untracked {
 			o.abortToolRoute(routeID, req.SessionID)
 		}
-		writeJSONError(w, http.StatusBadGateway, err.Error())
+		code := http.StatusBadGateway
+		if errors.Is(err, ErrUnsupportedOperation) {
+			code = http.StatusNotImplemented
+		}
+		writeJSONError(w, code, err.Error())
 		return
 	}
+	status, hdrs, respBody := upResp.StatusCode, upResp.Headers, upResp.Body
 
 	if status == http.StatusAccepted {
 		o.observeToolHeaders(hdrs)
@@ -2103,16 +2678,21 @@ func (o *CrossPlaneOrchestrator) handleSessionStateProxy(w http.ResponseWriter, 
 	o.sessionStateProxied.Add(1)
 
 	if tr.ShouldSuspendActor {
-		payload, _ := json.Marshal(protocol.ActorActionRequest{
+		err := o.actorPlane.SuspendActor(r.Context(), tr.ActorID, protocol.ActorActionRequest{
 			SessionID: sessionID,
 			Reason:    "session_state_" + string(req.State),
 			TurnIndex: req.TurnIndex,
 		})
-		target := o.toolURL + "/v1/actors/" + url.PathEscape(tr.ActorID) + "/suspend"
-		err := o.postControlJSON(r.Context(), o.toolBreaker, target, payload)
 		o.engine.CompleteSuspend(sessionID, tr.ActorID, tr.SuspendDone, err == nil)
 		if err == nil {
 			o.actorSuspendsTriggered.Add(1)
+			o.emitEvent(DecisionEvent{
+				Type:      "suspend",
+				Plane:     "plane_a",
+				SessionID: sessionID,
+				ActorID:   tr.ActorID,
+				Summary:   fmt.Sprintf("Suspended actor %s on session state %s", tr.ActorID, req.State),
+			})
 		}
 	}
 	if tr.ShouldOffloadKV {
@@ -2124,9 +2704,16 @@ func (o *CrossPlaneOrchestrator) handleSessionStateProxy(w http.ResponseWriter, 
 			TurnIndex:  req.TurnIndex,
 			Timestamp:  o.now(),
 		}
-		if err := o.postKVHint(r.Context(), sessionID, "offload", hint); err == nil {
+		if err := o.kvPlane.OffloadKV(r.Context(), sessionID, hint); err == nil {
 			o.kvOffloadsTriggered.Add(1)
 			o.engine.MarkKVTier(sessionID, tr.OffloadTargetTier)
+			o.emitEvent(DecisionEvent{
+				Type:      "kv_offload",
+				Plane:     "plane_b",
+				SessionID: sessionID,
+				ActorID:   tr.ActorID,
+				Summary:   fmt.Sprintf("Offloaded KV for %s -> %s (session_state_%s)", sessionID, tr.OffloadTargetTier, req.State),
+			})
 		}
 	}
 	if tr.ShouldPrefetchKV {
@@ -2138,7 +2725,6 @@ func (o *CrossPlaneOrchestrator) handleSessionStateProxy(w http.ResponseWriter, 
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	path := "/v1/sessions/" + url.PathEscape(sessionID) + "/state"
 
 	upstreamStart := time.Now()
 	var (
@@ -2151,11 +2737,11 @@ func (o *CrossPlaneOrchestrator) handleSessionStateProxy(w http.ResponseWriter, 
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		inferStatus, _, _, inferErr = o.postUpstream(r.Context(), o.inferURL+path, fwdBody, r.Header, sessionID, req.ActorID)
+		inferStatus, inferErr = o.inferPlane.NotifySessionState(r.Context(), sessionID, fwdBody, r.Header, req.ActorID)
 	}()
 	go func() {
 		defer wg.Done()
-		toolStatus, _, _, toolErr = o.postUpstream(r.Context(), o.toolURL+path, fwdBody, r.Header, sessionID, req.ActorID)
+		toolStatus, toolErr = o.actorPlane.NotifySessionState(r.Context(), sessionID, fwdBody, r.Header, req.ActorID)
 	}()
 	wg.Wait()
 	upstreamDur := time.Since(upstreamStart)
@@ -2172,6 +2758,15 @@ func (o *CrossPlaneOrchestrator) handleSessionStateProxy(w http.ResponseWriter, 
 		writeJSONError(w, code, fmt.Sprintf("upstream rejected session state: infer=%d tool=%d", inferStatus, toolStatus))
 		return
 	}
+
+	o.emitEvent(DecisionEvent{
+		Type:      "session_state",
+		Plane:     "session",
+		SessionID: sessionID,
+		ActorID:   req.ActorID,
+		Summary:   fmt.Sprintf("Session %s transitioned to %s", sessionID, req.State),
+		Details:   map[string]any{"state": req.State, "reason": req.Reason},
+	})
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"session_id":   sessionID,
@@ -2266,9 +2861,9 @@ func (o *CrossPlaneOrchestrator) handleAdminSession(w http.ResponseWriter, r *ht
 			ActorRole: act.ActorRole,
 			Source:    "xplane-admin-delete",
 		})
-		path := "/v1/sessions/" + url.PathEscape(sessionID) + "/state"
-		_ = o.postControlJSON(r.Context(), o.inferBreaker, o.inferURL+path, delBody)
-		_ = o.postControlJSON(r.Context(), o.toolBreaker, o.toolURL+path, delBody)
+		_ = o.inferPlane.DeleteSession(r.Context(), sessionID, delBody)
+		_ = o.actorPlane.DeleteSession(r.Context(), sessionID, delBody)
+		o.cancelSessionKVTimer(sessionID)
 
 		o.engine.FinalizeDeleteSession(sessionID)
 
@@ -2293,11 +2888,11 @@ func (o *CrossPlaneOrchestrator) handleMergedSignals(w http.ResponseWriter, r *h
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		inferErr = o.getJSON(r.Context(), o.inferURL+"/v1/signals", &inferSig)
+		inferSig, inferErr = o.inferPlane.Signals(r.Context())
 	}()
 	go func() {
 		defer wg.Done()
-		toolErr = o.getJSON(r.Context(), o.toolURL+"/v1/signals", &toolSig)
+		toolSig, toolErr = o.actorPlane.Signals(r.Context())
 	}()
 	wg.Wait()
 
@@ -2344,32 +2939,31 @@ func (o *CrossPlaneOrchestrator) maybeSuspendOnLLMWait(sessionID string, admitte
 	o.bgWG.Add(1)
 	go func() {
 		defer o.bgWG.Done()
-		payload, _ := json.Marshal(protocol.ActorActionRequest{
-			SessionID: sessionID,
-			Reason:    "xplane_llm_wait_202",
-			TurnIndex: turnIdx,
-		})
-		target := o.toolURL + "/v1/actors/" + url.PathEscape(dec.ActorID) + "/suspend"
-		err := o.postControlJSON(o.ctx, o.toolBreaker, target, payload)
-		o.engine.CompleteSuspend(sessionID, dec.ActorID, dec.Done, err == nil)
-		if err == nil {
-			o.actorSuspendsTriggered.Add(1)
+		err := o.executeSuspendSync(o.ctx, sessionID, dec.ActorID, dec.Done, "xplane_llm_wait_202", turnIdx, "", waitEstMs)
+		if err == nil && dec.PrewarmMode == protocol.PrewarmModeOpenLoopTimer {
+			o.armOpenLoopPrewarmTimer(sessionID, false, dec.PrewarmDelayMs, turnIdx, "", nil)
 		}
 	}()
 }
 
 func (o *CrossPlaneOrchestrator) executeStopGraceSuspend(sessionID, actorID string, done chan struct{}, turnIdx int) {
-	payload, _ := json.Marshal(protocol.ActorActionRequest{
+	err := o.actorPlane.SuspendActor(o.ctx, actorID, protocol.ActorActionRequest{
 		SessionID: sessionID,
 		Reason:    "xplane_stop_grace",
 		TurnIndex: turnIdx,
 	})
-	target := o.toolURL + "/v1/actors/" + url.PathEscape(actorID) + "/suspend"
-	err := o.postControlJSON(o.ctx, o.toolBreaker, target, payload)
 	o.engine.CompleteSuspend(sessionID, actorID, done, err == nil)
 	if err == nil {
 		o.actorSuspendsTriggered.Add(1)
 		o.stopGraceSuspends.Add(1)
+		o.emitEvent(DecisionEvent{
+			Type:      "suspend",
+			Plane:     "plane_a",
+			SessionID: sessionID,
+			ActorID:   actorID,
+			Summary:   fmt.Sprintf("Suspended actor %s after stop-grace dwell", actorID),
+			Details:   map[string]any{"reason": "xplane_stop_grace", "turn_index": turnIdx},
+		})
 	}
 }
 
@@ -2377,6 +2971,17 @@ func (o *CrossPlaneOrchestrator) executePrewarm(
 	ctx context.Context,
 	sessionID, actorID, toolName string,
 	turnIdx int,
+	waitSuspend chan struct{},
+	done chan struct{},
+) {
+	o.executePrewarmWithReason(ctx, sessionID, actorID, toolName, "xplane_frame1_prewarm", turnIdx, "", waitSuspend, done)
+}
+
+func (o *CrossPlaneOrchestrator) executePrewarmWithReason(
+	ctx context.Context,
+	sessionID, actorID, toolName, reason string,
+	turnIdx int,
+	callID string,
 	waitSuspend chan struct{},
 	done chan struct{},
 ) {
@@ -2388,27 +2993,49 @@ func (o *CrossPlaneOrchestrator) executePrewarm(
 			return
 		}
 	}
-	payload, _ := json.Marshal(protocol.ActorActionRequest{
+	req := protocol.ActorActionRequest{
 		SessionID: sessionID,
 		ToolName:  toolName,
-		Reason:    "xplane_frame1_prewarm",
+		Reason:    reason,
 		TurnIndex: turnIdx,
-	})
-	target := o.toolURL + "/v1/actors/" + url.PathEscape(actorID) + "/prewarm"
-	err := o.postControlJSON(ctx, o.toolBreaker, target, payload)
+	}
+	// Retry transient ResumeActor failures with bounded backoff so a single
+	// hiccup never strands a suspended actor.
+	backoffs := []float64{0, 100, 250}
+	var err error
+	for attempt, delayMs := range backoffs {
+		if attempt > 0 {
+			if sleepErr := sleepScaledMs(ctx, delayMs, o.timeScale); sleepErr != nil {
+				break
+			}
+		}
+		err = o.actorPlane.ResumeActor(ctx, actorID, req)
+		if err == nil || isActorGoneError(err) || ctx.Err() != nil {
+			break
+		}
+	}
 	o.engine.CompletePrewarm(sessionID, actorID, done, err == nil)
 	if err == nil {
 		o.actorPrewarmsTriggered.Add(1)
+		o.emitEvent(DecisionEvent{
+			Type:      "prewarm",
+			Plane:     "plane_a",
+			SessionID: sessionID,
+			ActorID:   actorID,
+			CallID:    callID,
+			Summary:   fmt.Sprintf("Prewarmed/resumed actor %s (%s)", actorID, reason),
+			Details:   map[string]any{"reason": reason, "tool_name": toolName, "turn_index": turnIdx},
+		})
+	} else {
+		o.emitEvent(DecisionEvent{
+			Type:      "prewarm_error",
+			Plane:     "plane_a",
+			SessionID: sessionID,
+			ActorID:   actorID,
+			CallID:    callID,
+			Summary:   fmt.Sprintf("ResumeActor(%s) failed (%s): %v", actorID, reason, err),
+		})
 	}
-}
-
-func (o *CrossPlaneOrchestrator) postKVHint(ctx context.Context, sessionID, actionPath string, hint protocol.KVHint) error {
-	payload, err := json.Marshal(hint)
-	if err != nil {
-		return err
-	}
-	target := o.inferURL + "/v1/kv/" + url.PathEscape(sessionID) + "/" + actionPath
-	return o.postControlJSON(ctx, o.inferBreaker, target, payload)
 }
 
 func (o *CrossPlaneOrchestrator) triggerKVPrefetchAsync(sessionID string, turnIdx int, reason string) {
@@ -2423,9 +3050,16 @@ func (o *CrossPlaneOrchestrator) triggerKVPrefetchAsync(sessionID string, turnId
 			TurnIndex:  turnIdx,
 			Timestamp:  o.now(),
 		}
-		if err := o.postKVHint(o.ctx, sessionID, "prefetch", hint); err == nil {
+		if err := o.kvPlane.PrefetchKV(o.ctx, sessionID, hint); err == nil {
 			o.kvPrefetchesTriggered.Add(1)
 			o.engine.MarkKVTier(sessionID, protocol.KVTierHBM)
+			o.emitEvent(DecisionEvent{
+				Type:      "kv_prefetch",
+				Plane:     "plane_b",
+				SessionID: sessionID,
+				Summary:   fmt.Sprintf("Prefetched KV for %s -> HBM (%s)", sessionID, reason),
+				Details:   map[string]any{"reason": reason, "turn_index": turnIdx},
+			})
 		}
 	}()
 }
@@ -2469,170 +3103,117 @@ func (o *CrossPlaneOrchestrator) triggerKVOffloadAndPrefetch(sessionID, routeID 
 			o.routeMu.Unlock()
 		}()
 
-		offloadHint := protocol.KVHint{
-			SessionID:  sessionID,
-			Action:     protocol.KVHintMove,
-			SourceTier: protocol.KVTierHBM,
-			TargetTier: dec.TargetTier,
-			Reason:     "xplane_tool_wait_202",
-			TurnIndex:  turnIdx,
-			Timestamp:  o.now(),
-		}
-		if err := o.postKVHint(timerCtx, sessionID, "offload", offloadHint); err != nil {
-			return
-		}
-		o.kvOffloadsTriggered.Add(1)
-		o.engine.MarkKVTier(sessionID, dec.TargetTier)
-		if routeID != "" {
-			o.routeMu.Lock()
-			if rt, ok := o.toolRoutes[routeID]; ok {
-				rt.kvOffloaded = true
-			}
-			o.routeMu.Unlock()
-		}
-
-		if !dec.SchedulePrefetch {
-			return
-		}
-		if dec.PrefetchLeadMs > 0 {
-			if err := sleepScaledMs(timerCtx, dec.PrefetchLeadMs, o.timeScale); err != nil {
-				return
-			}
-		}
-		if timerCtx.Err() != nil {
-			return
-		}
-
-		prefetchHint := protocol.KVHint{
-			SessionID:  sessionID,
-			Action:     protocol.KVHintPrefetch,
-			SourceTier: dec.TargetTier,
-			TargetTier: protocol.KVTierHBM,
-			Reason:     "xplane_proactive_prefetch",
-			TurnIndex:  turnIdx,
-			Timestamp:  o.now(),
-		}
-		if err := o.postKVHint(timerCtx, sessionID, "prefetch", prefetchHint); err != nil {
-			return
-		}
-		o.kvPrefetchesTriggered.Add(1)
-		o.engine.MarkKVTier(sessionID, protocol.KVTierHBM)
-
-		if err := sleepScaledMs(timerCtx, dec.WatchdogWaitMs, o.timeScale); err != nil {
-			return
-		}
-		if timerCtx.Err() != nil {
-			return
-		}
-
-		watchdogHint := protocol.KVHint{
-			SessionID:  sessionID,
-			Action:     protocol.KVHintMove,
-			SourceTier: protocol.KVTierHBM,
-			TargetTier: protocol.KVTierG3,
-			Reason:     "xplane_heavy_tail_watchdog",
-			TurnIndex:  turnIdx,
-			Timestamp:  o.now(),
-		}
-		if err := o.postKVHint(timerCtx, sessionID, "offload", watchdogHint); err == nil {
-			o.kvWatchdogReOffloads.Add(1)
-			o.engine.MarkKVTier(sessionID, protocol.KVTierG3)
-		}
+		o.runKVOffloadLifecycle(timerCtx, sessionID, routeID, 0, dec, turnIdx, "xplane_tool_wait_202")
 	}()
 }
 
-// postControlJSON executes an advisory cross-plane control RPC guarded by cb.
-// Only transport/timeout errors and HTTP 5xx responses count as breaker
-// failures; HTTP 4xx responses and caller context.Canceled never trip the
-// shared breaker.
-func (o *CrossPlaneOrchestrator) postControlJSON(ctx context.Context, cb *policy.CircuitBreaker, targetURL string, body []byte) error {
-	allowed, gen := cb.Allow()
-	if !allowed {
-		o.controlErrorsFailOpen.Add(1)
-		return protocol.ErrCircuitOpen
+func (o *CrossPlaneOrchestrator) runKVOffloadLifecycle(
+	timerCtx context.Context,
+	sessionID, routeID string,
+	expectedEpoch uint64,
+	dec policy.KVOffloadDecision,
+	turnIdx int,
+	reason string,
+) {
+	if expectedEpoch > 0 && !o.engine.CanOffloadResponseKV(sessionID, expectedEpoch) {
+		return
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, o.controlTimeout)
-	defer cancel()
-
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, targetURL, bytes.NewReader(body))
-	if err != nil {
-		cb.ReleaseProbe(gen)
-		o.controlErrorsFailOpen.Add(1)
-		return err
+	offloadHint := protocol.KVHint{
+		SessionID:  sessionID,
+		Action:     protocol.KVHintMove,
+		SourceTier: protocol.KVTierHBM,
+		TargetTier: dec.TargetTier,
+		Reason:     reason,
+		TurnIndex:  turnIdx,
+		Timestamp:  o.now(),
 	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := o.controlClient.Do(req)
-	if err != nil {
-		if errors.Is(err, context.Canceled) && ctx.Err() != nil {
-			// Caller canceled: do not penalize the shared breaker.
-			cb.ReleaseProbe(gen)
-			return err
+	if err := o.kvPlane.OffloadKV(timerCtx, sessionID, offloadHint); err != nil {
+		return
+	}
+	o.kvOffloadsTriggered.Add(1)
+	o.engine.MarkKVTier(sessionID, dec.TargetTier)
+	o.emitEvent(DecisionEvent{
+		Type:      "kv_offload",
+		Plane:     "plane_b",
+		SessionID: sessionID,
+		Summary:   fmt.Sprintf("Offloaded KV for %s -> %s (%s)", sessionID, dec.TargetTier, reason),
+		Details: map[string]any{
+			"target_tier":       dec.TargetTier,
+			"schedule_prefetch": dec.SchedulePrefetch,
+			"prefetch_lead_ms":  round2(dec.PrefetchLeadMs),
+			"reason":            reason,
+			"turn_index":        turnIdx,
+		},
+	})
+	if routeID != "" {
+		o.routeMu.Lock()
+		if rt, ok := o.toolRoutes[routeID]; ok {
+			rt.kvOffloaded = true
 		}
-		cb.RecordFailure(gen)
-		o.controlErrorsFailOpen.Add(1)
-		return err
+		o.routeMu.Unlock()
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-	_ = resp.Body.Close()
 
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		cb.RecordSuccess(gen)
-		return nil
+	if !dec.SchedulePrefetch {
+		return
 	}
-	if resp.StatusCode >= 500 {
-		cb.RecordFailure(gen)
-		o.controlErrorsFailOpen.Add(1)
-		return &controlStatusError{statusCode: resp.StatusCode, targetURL: targetURL}
+	if dec.PrefetchLeadMs > 0 {
+		if err := sleepScaledMs(timerCtx, dec.PrefetchLeadMs, o.timeScale); err != nil {
+			return
+		}
 	}
-	// 4xx is a client/tenant error, not a control-plane outage.
-	cb.ReleaseProbe(gen)
-	return &controlStatusError{statusCode: resp.StatusCode, targetURL: targetURL}
-}
+	if timerCtx.Err() != nil {
+		return
+	}
 
-func (o *CrossPlaneOrchestrator) postUpstream(
-	ctx context.Context,
-	targetURL string,
-	body []byte,
-	inHeaders http.Header,
-	sessionID, actorID string,
-) (int, http.Header, []byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(body))
-	if err != nil {
-		return 0, nil, nil, err
+	prefetchHint := protocol.KVHint{
+		SessionID:  sessionID,
+		Action:     protocol.KVHintPrefetch,
+		SourceTier: dec.TargetTier,
+		TargetTier: protocol.KVTierHBM,
+		Reason:     "xplane_proactive_prefetch",
+		TurnIndex:  turnIdx,
+		Timestamp:  o.now(),
 	}
-	req.Header.Set("Content-Type", "application/json")
-	forwardClientHeaders(req.Header, inHeaders, sessionID, actorID)
-	resp, err := o.httpClient.Do(req)
-	if err != nil {
-		return 0, nil, nil, err
+	if err := o.kvPlane.PrefetchKV(timerCtx, sessionID, prefetchHint); err != nil {
+		return
 	}
-	defer resp.Body.Close()
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, o.maxBodyBytes+1))
-	if err != nil {
-		return resp.StatusCode, resp.Header, nil, err
-	}
-	if int64(len(respBody)) > o.maxBodyBytes {
-		return http.StatusBadGateway, nil, nil, protocol.ErrBodyTooLarge
-	}
-	return resp.StatusCode, resp.Header, respBody, nil
-}
+	o.kvPrefetchesTriggered.Add(1)
+	o.engine.MarkKVTier(sessionID, protocol.KVTierHBM)
+	o.emitEvent(DecisionEvent{
+		Type:      "kv_prefetch",
+		Plane:     "plane_b",
+		SessionID: sessionID,
+		Summary:   fmt.Sprintf("Proactively prefetched KV for %s -> HBM", sessionID),
+		Details:   map[string]any{"reason": "xplane_proactive_prefetch", "turn_index": turnIdx},
+	})
 
-func (o *CrossPlaneOrchestrator) getJSON(ctx context.Context, targetURL string, dst any) error {
-	reqCtx, cancel := context.WithTimeout(ctx, o.controlTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		return err
+	if err := sleepScaledMs(timerCtx, dec.WatchdogWaitMs, o.timeScale); err != nil {
+		return
 	}
-	resp, err := o.controlClient.Do(req)
-	if err != nil {
-		return err
+	if timerCtx.Err() != nil {
+		return
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("GET %s returned status %d", targetURL, resp.StatusCode)
+
+	watchdogHint := protocol.KVHint{
+		SessionID:  sessionID,
+		Action:     protocol.KVHintMove,
+		SourceTier: protocol.KVTierHBM,
+		TargetTier: protocol.KVTierG3,
+		Reason:     "xplane_heavy_tail_watchdog",
+		TurnIndex:  turnIdx,
+		Timestamp:  o.now(),
 	}
-	return json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(dst)
+	if err := o.kvPlane.OffloadKV(timerCtx, sessionID, watchdogHint); err == nil {
+		o.kvWatchdogReOffloads.Add(1)
+		o.engine.MarkKVTier(sessionID, protocol.KVTierG3)
+		o.emitEvent(DecisionEvent{
+			Type:      "kv_offload",
+			Plane:     "plane_b",
+			SessionID: sessionID,
+			Summary:   fmt.Sprintf("Heavy-tail watchdog re-offloaded KV for %s -> G3", sessionID),
+			Details:   map[string]any{"target_tier": protocol.KVTierG3, "reason": "xplane_heavy_tail_watchdog", "turn_index": turnIdx},
+		})
+	}
 }
 
 func (o *CrossPlaneOrchestrator) observeInferHeaders(hdrs http.Header) {
@@ -2693,7 +3274,7 @@ func (o *CrossPlaneOrchestrator) unregisterSyncWaiter(reqID string) {
 		delete(o.syncWaiters, reqID)
 		o.recordCompletedSyncLocked(reqID)
 	}
-	if len(o.syncWaiters) == 0 && o.syncDrained != nil {
+	if len(o.syncWaiters) == 0 && o.detachedActive == 0 && o.syncDrained != nil {
 		close(o.syncDrained)
 		o.syncDrained = nil
 	}
@@ -2713,7 +3294,7 @@ func (o *CrossPlaneOrchestrator) deliverSyncWaiter(reqID, token string, checkTok
 	}
 	delete(o.syncWaiters, reqID)
 	o.recordCompletedSyncLocked(reqID)
-	if len(o.syncWaiters) == 0 && o.syncDrained != nil {
+	if len(o.syncWaiters) == 0 && o.detachedActive == 0 && o.syncDrained != nil {
 		close(o.syncDrained)
 		o.syncDrained = nil
 	}

@@ -5,6 +5,7 @@ package policy
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -43,6 +44,18 @@ type OptimizationFlags struct {
 	// or archived session transitions back to open.
 	SessionInvokeKVPrewarm bool `json:"session_invoke_kv_prewarm"`
 
+	// InActorReplay enables Topology 1 mid-LLM suspension and idempotent
+	// X-Agent-Call-Id replay for in-actor-agent harnesses. When false (or when
+	// X-Agent-Call-Id is absent), in-actor-agent actors are never suspended
+	// mid-LLM wait.
+	InActorReplay bool `json:"in_actor_replay"`
+	// PrewarmMode selects how suspended actors are woken: frame1 (default),
+	// open-loop-timer, or demand-wake.
+	PrewarmMode protocol.PrewarmMode `json:"prewarm_mode,omitempty"`
+	// PrewarmLeadMs sets the lead time before E[T_llm_ms] used by
+	// open-loop-timer prewarm mode (defaults to protocol.DefaultPrewarmLeadMs).
+	PrewarmLeadMs float64 `json:"prewarm_lead_ms,omitempty"`
+
 	// SuspendThresholdMs overrides protocol.DefaultSuspendThresholdMs when > 0.
 	SuspendThresholdMs float64 `json:"suspend_threshold_ms,omitempty"`
 	// KVOffloadThresholdMs overrides protocol.DefaultKVOffloadThresholdMs when > 0.
@@ -55,6 +68,12 @@ type OptimizationFlags struct {
 	KVPrefetchLeadFraction float64 `json:"kv_prefetch_lead_fraction,omitempty"`
 	// KVPrefetchWatchdogWaitMs overrides protocol.DefaultKVPrefetchWatchdogWaitMs when > 0.
 	KVPrefetchWatchdogWaitMs float64 `json:"kv_prefetch_watchdog_wait_ms,omitempty"`
+
+	// Explicit-zero markers set by Set* helpers / live config patches so callers
+	// can explicitly configure 0ms thresholds without falling back to defaults.
+	prewarmLeadExplicit        bool
+	suspendThresholdExplicit   bool
+	kvOffloadThresholdExplicit bool
 }
 
 // DefaultOptimizationFlags returns OptimizationFlags with O1 through O6 enabled
@@ -67,6 +86,9 @@ func DefaultOptimizationFlags() OptimizationFlags {
 		KVOffloadOnToolWait:      true,
 		SessionIdleSleep:         true,
 		SessionInvokeKVPrewarm:   true,
+		InActorReplay:            false,
+		PrewarmMode:              protocol.PrewarmModeFrame1,
+		PrewarmLeadMs:            protocol.DefaultPrewarmLeadMs,
 		SuspendThresholdMs:       protocol.DefaultSuspendThresholdMs,
 		KVOffloadThresholdMs:     protocol.DefaultKVOffloadThresholdMs,
 		KVG3ToolThresholdMs:      protocol.DefaultKVG3ToolThresholdMs,
@@ -76,8 +98,81 @@ func DefaultOptimizationFlags() OptimizationFlags {
 	}
 }
 
+// Validate checks boundary invariants on OptimizationFlags.
+func (f OptimizationFlags) Validate() error {
+	if f.PrewarmMode != "" && !f.PrewarmMode.Valid() {
+		return fmt.Errorf("%w: %q", protocol.ErrInvalidPrewarmMode, f.PrewarmMode)
+	}
+	for name, v := range map[string]float64{
+		"prewarm_lead_ms":              f.PrewarmLeadMs,
+		"suspend_threshold_ms":         f.SuspendThresholdMs,
+		"kv_offload_threshold_ms":      f.KVOffloadThresholdMs,
+		"kv_g3_tool_threshold_ms":      f.KVG3ToolThresholdMs,
+		"kv_prefetch_max_est_ms":       f.KVPrefetchMaxEstMs,
+		"kv_prefetch_watchdog_wait_ms": f.KVPrefetchWatchdogWaitMs,
+	} {
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+			return fmt.Errorf("%w: %s must be finite and non-negative", protocol.ErrInvalidConfig, name)
+		}
+	}
+	if math.IsNaN(f.KVPrefetchLeadFraction) || math.IsInf(f.KVPrefetchLeadFraction, 0) || f.KVPrefetchLeadFraction < 0 || f.KVPrefetchLeadFraction > 1.0 {
+		return fmt.Errorf("%w: kv_prefetch_lead_fraction must be within [0, 1]", protocol.ErrInvalidConfig)
+	}
+	return nil
+}
+
+// EffectivePrewarmMode returns the active actor prewarm strategy.
+func (f OptimizationFlags) EffectivePrewarmMode() protocol.PrewarmMode {
+	if f.PrewarmMode.Valid() {
+		return f.PrewarmMode
+	}
+	return protocol.PrewarmModeFrame1
+}
+
+// SetPrewarmLeadMs explicitly sets PrewarmLeadMs (allowing 0).
+func (f *OptimizationFlags) SetPrewarmLeadMs(v float64) {
+	f.PrewarmLeadMs = v
+	f.prewarmLeadExplicit = true
+}
+
+// SetSuspendThresholdMs explicitly sets SuspendThresholdMs (allowing 0).
+func (f *OptimizationFlags) SetSuspendThresholdMs(v float64) {
+	f.SuspendThresholdMs = v
+	f.suspendThresholdExplicit = true
+}
+
+// SetKVOffloadThresholdMs explicitly sets KVOffloadThresholdMs (allowing 0).
+func (f *OptimizationFlags) SetKVOffloadThresholdMs(v float64) {
+	f.KVOffloadThresholdMs = v
+	f.kvOffloadThresholdExplicit = true
+}
+
+// EffectivePrewarmLeadMs returns the active prewarm lead time in milliseconds.
+func (f OptimizationFlags) EffectivePrewarmLeadMs() float64 {
+	if f.prewarmLeadExplicit && f.PrewarmLeadMs >= 0 {
+		return f.PrewarmLeadMs
+	}
+	if f.PrewarmLeadMs > 0 {
+		return f.PrewarmLeadMs
+	}
+	return protocol.DefaultPrewarmLeadMs
+}
+
+// PrewarmDelayMs returns max(0, estLLMMs - EffectivePrewarmLeadMs()) for
+// open-loop-timer prewarm scheduling.
+func (f OptimizationFlags) PrewarmDelayMs(estLLMMs float64) float64 {
+	delay := estLLMMs - f.EffectivePrewarmLeadMs()
+	if delay < 0 || math.IsNaN(delay) {
+		return 0
+	}
+	return delay
+}
+
 // EffectiveSuspendThresholdMs returns the active suspend threshold in ms.
 func (f OptimizationFlags) EffectiveSuspendThresholdMs() float64 {
+	if f.suspendThresholdExplicit && f.SuspendThresholdMs >= 0 {
+		return f.SuspendThresholdMs
+	}
 	if f.SuspendThresholdMs > 0 {
 		return f.SuspendThresholdMs
 	}
@@ -86,6 +181,9 @@ func (f OptimizationFlags) EffectiveSuspendThresholdMs() float64 {
 
 // EffectiveKVOffloadThresholdMs returns the active KV offload threshold in ms.
 func (f OptimizationFlags) EffectiveKVOffloadThresholdMs() float64 {
+	if f.kvOffloadThresholdExplicit && f.KVOffloadThresholdMs >= 0 {
+		return f.KVOffloadThresholdMs
+	}
 	if f.KVOffloadThresholdMs > 0 {
 		return f.KVOffloadThresholdMs
 	}
@@ -350,11 +448,14 @@ const (
 
 // SuspendDecision instructs the orchestrator whether to suspend an actor.
 type SuspendDecision struct {
-	ShouldSuspend bool
-	ActorID       string
-	Done          chan struct{}
-	SkippedRole   bool
-	SkippedBusy   bool
+	ShouldSuspend  bool
+	ActorID        string
+	ActorRole      protocol.ActorRole
+	Done           chan struct{}
+	SkippedRole    bool
+	SkippedBusy    bool
+	PrewarmMode    protocol.PrewarmMode
+	PrewarmDelayMs float64
 }
 
 // PrewarmDecision instructs the orchestrator whether to pre-warm an actor on Frame-1.
@@ -431,26 +532,27 @@ type DeleteAction struct {
 }
 
 type sessionRecord struct {
-	sessionID        string
-	actorID          string
-	actorRole        protocol.ActorRole
-	adminBound       bool
-	roleExplicit     bool
-	state            protocol.SessionLifecycleState
-	actorState       protocol.ActorState
-	kvTier           protocol.KVTier
-	inFlightLLM      int
-	inFlightTools    int
-	epoch            uint64
-	lastLLMActivity  time.Time
-	lastToolActivity time.Time
-	idleSince        time.Time
-	suspendPending   bool
-	suspendFailures  int
-	nextSuspendRetry time.Time
-	stopGraceTimer   *time.Timer
-	suspendDone      chan struct{}
-	prewarmDone      chan struct{}
+	sessionID           string
+	actorID             string
+	actorRole           protocol.ActorRole
+	adminBound          bool
+	roleExplicit        bool
+	state               protocol.SessionLifecycleState
+	actorState          protocol.ActorState
+	kvTier              protocol.KVTier
+	inFlightLLM         int
+	inFlightTools       int
+	epoch               uint64
+	lastLLMActivity     time.Time
+	lastToolActivity    time.Time
+	idleSince           time.Time
+	suspendPending      bool
+	replaySuspendActive bool
+	suspendFailures     int
+	nextSuspendRetry    time.Time
+	stopGraceTimer      *time.Timer
+	suspendDone         chan struct{}
+	prewarmDone         chan struct{}
 }
 
 // Engine is xplane's pure, concurrency-safe cross-plane policy state machine.
@@ -497,9 +599,29 @@ func NewEngine(cfg EngineConfig) *Engine {
 	}
 }
 
-// Flags returns a copy of the configured OptimizationFlags.
+// Flags returns a race-free snapshot of the active OptimizationFlags.
 func (e *Engine) Flags() OptimizationFlags {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	return e.flags
+}
+
+// UpdateFlags atomically mutates and validates OptimizationFlags under e.mu.
+// If mutate or Validate returns an error, the active flags remain unchanged.
+func (e *Engine) UpdateFlags(mutate func(*OptimizationFlags) error) (OptimizationFlags, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	next := e.flags
+	if mutate != nil {
+		if err := mutate(&next); err != nil {
+			return e.flags, err
+		}
+	}
+	if err := next.Validate(); err != nil {
+		return e.flags, err
+	}
+	e.flags = next
+	return next, nil
 }
 
 // Close marks the engine closed, cancels all pending stop-grace dwell timers,
@@ -639,6 +761,31 @@ func (e *Engine) GetSession(sessionID string) (SessionSnapshot, bool) {
 	return snapshotLocked(s), true
 }
 
+// ReplaySuspendedActor identifies a session whose actor was suspended via
+// Topology 1 in-actor replay and has not yet returned to RUNNING.
+type ReplaySuspendedActor struct {
+	SessionID string
+	ActorID   string
+}
+
+// ReplaySuspendedSessions returns all non-terminal sessions currently marked
+// replaySuspendActive so graceful shutdown can best-effort wake them before
+// terminating.
+func (e *Engine) ReplaySuspendedSessions() []ReplaySuspendedActor {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var out []ReplaySuspendedActor
+	for _, s := range e.sessions {
+		if s.replaySuspendActive && !s.state.IsTerminal() && s.actorID != "" {
+			out = append(out, ReplaySuspendedActor{
+				SessionID: s.sessionID,
+				ActorID:   s.actorID,
+			})
+		}
+	}
+	return out
+}
+
 // SessionCount returns the number of currently tracked sessions.
 func (e *Engine) SessionCount() int {
 	e.mu.Lock()
@@ -696,11 +843,18 @@ func (e *Engine) BeginLLMRequest(sessionID, actorID string, role protocol.ActorR
 }
 
 // OnLLMAccepted evaluates O1 actor suspension when the inference plane returns
-// HTTP 202 with X-LLM-Wait-Estimate-Ms. When admittedEpoch > 0 and the session
-// epoch has already advanced (for example because an early Frame-1 tool call or
-// tool request arrived before the 202 response returned), suspension is skipped
-// so the actor is never stranded in SUSPENDED after Frame-1.
+// HTTP 202 with X-LLM-Wait-Estimate-Ms without an idempotent X-Agent-Call-Id.
 func (e *Engine) OnLLMAccepted(sessionID string, admittedEpoch uint64, waitEstMs float64) SuspendDecision {
+	return e.OnLLMAcceptedWithCallID(sessionID, admittedEpoch, waitEstMs, false)
+}
+
+// OnLLMAcceptedWithCallID evaluates O1 actor suspension when waitEstMs is known.
+// For ActorRoleInActorAgent, suspension is allowed ONLY when InActorReplay is
+// enabled AND hasCallID is true (so an actor without X-Agent-Call-Id is never
+// suspended mid-LLM wait). When admittedEpoch > 0 and the session epoch has
+// already advanced (for example because an early Frame-1 tool call or tool
+// request arrived first), suspension is skipped so the actor is never stranded.
+func (e *Engine) OnLLMAcceptedWithCallID(sessionID string, admittedEpoch uint64, waitEstMs float64, hasCallID bool) SuspendDecision {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -714,7 +868,11 @@ func (e *Engine) OnLLMAccepted(sessionID string, admittedEpoch uint64, waitEstMs
 	if !ok || s.state.IsTerminal() || s.actorID == "" {
 		return SuspendDecision{}
 	}
-	if s.actorRole != protocol.ActorRoleToolExecutor {
+	if s.actorRole == protocol.ActorRoleInActorAgent {
+		if !e.flags.InActorReplay || !hasCallID {
+			return SuspendDecision{SkippedRole: true}
+		}
+	} else if s.actorRole != protocol.ActorRoleToolExecutor {
 		return SuspendDecision{SkippedRole: true}
 	}
 	if (admittedEpoch > 0 && s.epoch != admittedEpoch) ||
@@ -727,10 +885,19 @@ func (e *Engine) OnLLMAccepted(sessionID string, admittedEpoch uint64, waitEstMs
 
 	done := make(chan struct{})
 	s.suspendDone = done
+	s.replaySuspendActive = s.actorRole == protocol.ActorRoleInActorAgent && hasCallID
+	mode := e.flags.EffectivePrewarmMode()
+	var prewarmDelayMs float64
+	if mode == protocol.PrewarmModeOpenLoopTimer {
+		prewarmDelayMs = e.flags.PrewarmDelayMs(waitEstMs)
+	}
 	return SuspendDecision{
-		ShouldSuspend: true,
-		ActorID:       s.actorID,
-		Done:          done,
+		ShouldSuspend:  true,
+		ActorID:        s.actorID,
+		ActorRole:      s.actorRole,
+		Done:           done,
+		PrewarmMode:    mode,
+		PrewarmDelayMs: prewarmDelayMs,
 	}
 }
 
@@ -742,6 +909,8 @@ func (e *Engine) CompleteSuspend(sessionID, actorID string, done chan struct{}, 
 	if s, ok := e.sessions[sessionID]; ok {
 		if succeeded && !s.state.IsTerminal() && s.actorID == actorID {
 			s.actorState = protocol.ActorStateSuspended
+		} else if !succeeded {
+			s.replaySuspendActive = false
 		}
 		if s.suspendDone == done {
 			s.suspendDone = nil
@@ -777,7 +946,57 @@ func (e *Engine) OnFrame1ToolCall(sessionID string, stateful bool) PrewarmDecisi
 	s.epoch++
 	s.lastLLMActivity = e.now()
 
-	if s.actorRole != protocol.ActorRoleToolExecutor {
+	if s.actorRole == protocol.ActorRoleInActorAgent {
+		if !s.replaySuspendActive {
+			return PrewarmDecision{SkippedRole: true}
+		}
+	} else if s.actorRole != protocol.ActorRoleToolExecutor {
+		return PrewarmDecision{SkippedRole: true}
+	}
+	if s.prewarmDone != nil {
+		return PrewarmDecision{}
+	}
+	if s.actorState == protocol.ActorStateRunning && s.suspendDone == nil {
+		return PrewarmDecision{}
+	}
+
+	done := make(chan struct{})
+	waitSuspend := s.suspendDone
+	s.prewarmDone = done
+	if s.actorState == protocol.ActorStateSuspended {
+		s.actorState = protocol.ActorStateResuming
+	}
+	return PrewarmDecision{
+		ShouldPrewarm: true,
+		ActorID:       s.actorID,
+		WaitSuspend:   waitSuspend,
+		Done:          done,
+	}
+}
+
+// ClaimActorPrewarm claims a single-flight prewarm/resume barrier for
+// open-loop-timer or demand-wake actor wake strategies. For ActorRoleInActorAgent,
+// wake is allowed only when InActorReplay is enabled and hasCallID (or an active
+// replay suspension) holds.
+func (e *Engine) ClaimActorPrewarm(sessionID string, hasCallID bool) PrewarmDecision {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if e.closed {
+		return PrewarmDecision{}
+	}
+	s, ok := e.sessions[sessionID]
+	if !ok || s.state.IsTerminal() || s.actorID == "" {
+		return PrewarmDecision{}
+	}
+	if s.actorRole == protocol.ActorRoleInActorAgent {
+		// Never gate waking an already replay-suspended actor on the mutable
+		// InActorReplay feature flag so disabling InActorReplay live never
+		// strands suspended actors.
+		if !s.replaySuspendActive && (!e.flags.InActorReplay || !hasCallID) {
+			return PrewarmDecision{SkippedRole: true}
+		}
+	} else if s.actorRole != protocol.ActorRoleToolExecutor {
 		return PrewarmDecision{SkippedRole: true}
 	}
 	if s.prewarmDone != nil {
@@ -808,6 +1027,7 @@ func (e *Engine) CompletePrewarm(sessionID, actorID string, done chan struct{}, 
 		if s.actorID == actorID {
 			if succeeded && !s.state.IsTerminal() {
 				s.actorState = protocol.ActorStateRunning
+				s.replaySuspendActive = false
 			} else if !succeeded && s.actorState == protocol.ActorStateResuming {
 				s.actorState = protocol.ActorStateSuspended
 			}
@@ -970,6 +1190,66 @@ func (e *Engine) OnToolAccepted(sessionID string, waitEstMs float64) KVOffloadDe
 	}
 }
 
+// OnResponseToolWait evaluates response-triggered O4 KV offload for Topology 1
+// (where tools execute inside the actor without /v1/tools/execute). Unlike
+// OnToolAccepted, it guards against late O4 firing after the next LLM turn has
+// already started by requiring inFlightLLM == 0 and s.epoch == completedEpoch.
+func (e *Engine) OnResponseToolWait(sessionID string, completedEpoch uint64, waitEstMs float64) KVOffloadDecision {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if e.closed || !e.flags.KVOffloadOnToolWait {
+		return KVOffloadDecision{}
+	}
+	if waitEstMs < e.flags.EffectiveKVOffloadThresholdMs() {
+		return KVOffloadDecision{}
+	}
+	s, ok := e.sessions[sessionID]
+	if !ok || s.state.IsTerminal() || s.inFlightLLM > 0 {
+		return KVOffloadDecision{}
+	}
+	if completedEpoch > 0 && s.epoch != completedEpoch {
+		return KVOffloadDecision{}
+	}
+
+	targetTier := protocol.KVTierDRAM
+	if waitEstMs >= e.flags.EffectiveKVG3ToolThresholdMs() {
+		targetTier = protocol.KVTierG3
+	}
+
+	schedulePrefetch := targetTier == protocol.KVTierDRAM && waitEstMs <= e.flags.EffectiveKVPrefetchMaxEstMs()
+	leadMs := waitEstMs*e.flags.EffectiveKVPrefetchLeadFraction() - 150.0
+	if leadMs < 0 {
+		leadMs = 0
+	}
+
+	return KVOffloadDecision{
+		ShouldOffload:    true,
+		TargetTier:       targetTier,
+		SchedulePrefetch: schedulePrefetch,
+		PrefetchLeadMs:   leadMs,
+		WatchdogWaitMs:   e.flags.EffectiveKVPrefetchWatchdogWaitMs(),
+	}
+}
+
+// CanOffloadResponseKV re-checks right before issuing a response-triggered
+// OffloadKV RPC that no newer LLM turn has started on sessionID.
+func (e *Engine) CanOffloadResponseKV(sessionID string, completedEpoch uint64) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed || !e.flags.KVOffloadOnToolWait {
+		return false
+	}
+	s, ok := e.sessions[sessionID]
+	if !ok || s.state.IsTerminal() || s.inFlightLLM > 0 {
+		return false
+	}
+	if completedEpoch > 0 && s.epoch != completedEpoch {
+		return false
+	}
+	return true
+}
+
 // EndToolRequest decrements inFlightTools and refreshes tool activity timestamp.
 func (e *Engine) EndToolRequest(sessionID string) {
 	now := e.now()
@@ -989,6 +1269,7 @@ func (e *Engine) MarkActorRunning(sessionID string) {
 	defer e.mu.Unlock()
 	if s, ok := e.sessions[sessionID]; ok && !s.state.IsTerminal() {
 		s.actorState = protocol.ActorStateRunning
+		s.replaySuspendActive = false
 	}
 }
 
