@@ -1,0 +1,288 @@
+# GKE Kubernetes manifest for xplane bridging an HTTP Inference Gateway / Async
+# Adapter (sitting in front of ghcr.io/llm-d/llm-d-async:v1.1.0 queue workers
+# and llm-d-router) with an async tool_executor service.
+#
+# Single-replica design note:
+#   Waiters, callback routes, and session state live in process memory, so this
+#   manifest deploys replicas: 1 with strategy: Recreate. For horizontal scale,
+#   set --self-url=http://$(POD_IP):8080 via the Downward API and enable
+#   session-affine ingress routing (or attach a shared external route store).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: xplane-system
+  labels:
+    kubernetes.io/metadata.name: xplane-system
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: llmd-system
+  labels:
+    kubernetes.io/metadata.name: llmd-system
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ate-system
+  labels:
+    kubernetes.io/metadata.name: ate-system
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: xplane
+  namespace: xplane-system
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: xplane-callback-secret
+  namespace: xplane-system
+type: Opaque
+stringData:
+  # Replace with a strong 256-bit random token before applying in production.
+  callback-secret: "replace-with-strong-random-secret"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: xplane
+  namespace: xplane-system
+  labels:
+    app.kubernetes.io/name: xplane
+spec:
+  selector:
+    app.kubernetes.io/name: xplane
+  ports:
+    - name: data
+      port: 8080
+      targetPort: 8080
+    - name: admin
+      port: 9090
+      targetPort: 9090
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: xplane
+  namespace: xplane-system
+  labels:
+    app.kubernetes.io/name: xplane
+spec:
+  # Single replica required for in-memory waiters and callback routes.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: xplane
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: xplane
+    spec:
+      serviceAccountName: xplane
+      terminationGracePeriodSeconds: 40
+      containers:
+        - name: xplane
+          image: ghcr.io/liu-cong/xplane:v0.1.0
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: XPLANE_CALLBACK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: xplane-callback-secret
+                  key: callback-secret
+          args:
+            - "--addr=:8080"
+            - "--admin-addr=:9090"
+            - "--infer-url=http://infer-gateway.llmd-system.svc.cluster.local:8080"
+            - "--tool-url=http://tool-executor.ate-system.svc.cluster.local:8080"
+            - "--self-url=http://xplane.xplane-system.svc.cluster.local:8080"
+            - "--atespaces=default,agents"
+            - "--callback-allowlist=*.agents.svc.cluster.local"
+            - "--callback-allow-cidr=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+            - "--callback-secret=$(XPLANE_CALLBACK_SECRET)"
+            - "--max-body-bytes=4194304"
+            - "--max-sessions=10000"
+            - "--idle-timeout=10m"
+            - "--idle-retention=1h"
+            - "--stop-grace=2s"
+            - "--callback-ttl=1h"
+            - "--control-timeout=2s"
+            - "--sync-timeout=5m"
+            - "--drain-delay=2s"
+            - "--shutdown-grace=25s"
+            - "--suspend-threshold-ms=500"
+            - "--kv-offload-threshold-ms=1500"
+          ports:
+            - name: data
+              containerPort: 8080
+            - name: admin
+              containerPort: 9090
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 9090
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 9090
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: 250m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
+---
+# Placeholder Services for the HTTP Inference Gateway (which fronts
+# ghcr.io/llm-d/llm-d-async:v1.1.0 queue workers and llm-d-router) and the
+# async tool_executor service so this manifest applies cleanly.
+apiVersion: v1
+kind: Service
+metadata:
+  name: infer-gateway
+  namespace: llmd-system
+  labels:
+    app.kubernetes.io/name: infer-gateway
+spec:
+  selector:
+    app.kubernetes.io/name: infer-gateway
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tool-executor
+  namespace: ate-system
+  labels:
+    app.kubernetes.io/name: tool-executor
+spec:
+  selector:
+    app.kubernetes.io/name: tool-executor
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+# Reference llm-d-async v1.1.0 GCP Pub/Sub transport ConfigMap and Deployment.
+# Replace YOUR_GCP_PROJECT and queue names before applying.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: llm-d-async-config
+  namespace: llmd-system
+data:
+  config.json: |
+    {
+      "project_id": "YOUR_GCP_PROJECT",
+      "result_topic_id": "llm-results",
+      "batch_size": 16,
+      "topics": [
+        {
+          "subscriber_id": "llm-requests-sub",
+          "igw_base_url": "http://llmd-epp.llmd-system.svc:80",
+          "request_path_url": "/v1/chat/completions",
+          "worker_pool_id": "default",
+          "gate_type": "constant",
+          "gate_params": {}
+        }
+      ]
+    }
+---
+# llm-d-async pulls requests enqueued by infer-gateway, invokes llm-d-router,
+# and publishes ResultMessage payloads to the results topic (delivered to
+# xplane's fixed authenticated POST /v1/callbacks/pubsub-push endpoint).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: llm-d-async
+  namespace: llmd-system
+  labels:
+    app.kubernetes.io/name: llm-d-async
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: llm-d-async
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: llm-d-async
+    spec:
+      containers:
+        - name: llm-d-async
+          image: ghcr.io/llm-d/llm-d-async:v1.1.0
+          args:
+            - "--transport=gcp-pubsub"
+            - "--transport-config-file=/etc/llm-d-async/config.json"
+          ports:
+            - name: health
+              containerPort: 8081
+            - name: metrics
+              containerPort: 9090
+          resources:
+            requests:
+              cpu: 500m
+              memory: 512Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/llm-d-async
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: llm-d-async-config
+---
+# Restrict data plane (:8080) to agent workload and execution-plane namespaces,
+# and restrict admin plane (:9090) strictly to monitoring and xplane-system.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: xplane-network-isolation
+  namespace: xplane-system
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: xplane
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agents
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: llmd-system
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ate-system
+      ports:
+        - port: 8080
+          protocol: TCP
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: xplane-system
+      ports:
+        - port: 9090
+          protocol: TCP

@@ -1,0 +1,15 @@
+# Reference sidecar wiring for codex-ws-proxy.
+#
+# Codex's remote exec-server speaks WebSocket, not xplane's async HTTP
+# POST /v1/tools/execute API. Run a codex-ws-proxy sidecar locally (for example
+# on 127.0.0.1:8095) that accepts Codex exec WebSocket connections and bridges
+# each tool invocation to xplane's POST /v1/tools/execute with a callback URL
+# allowlisted via xplane's --callback-allowlist=127.0.0.1:8095 flag.
+
+[sidecar.codex_ws_proxy]
+listen_ws = "ws://127.0.0.1:8095/ws"
+xplane_tool_url = "http://127.0.0.1:8080/v1/tools/execute"
+callback_base_url = "http://127.0.0.1:8095"
+session_id = "codex-session-01"
+actor_id = "default/codex-exec-01"
+actor_role = "tool-executor"

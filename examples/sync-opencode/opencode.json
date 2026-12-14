@@ -1,0 +1,28 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "xplane-llmd": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "xplane (llm-d Sync-to-Async Bridge)",
+      "options": {
+        "baseURL": "http://127.0.0.1:8080/v1",
+        "apiKey": "{env:XPLANE_API_KEY}",
+        "headers": {
+          "X-Agent-Session-Id": "opencode-session-01",
+          "X-Actor-Role": "tool-executor",
+          "Ate-Target-Actor": "default/opencode-sandbox-01"
+        }
+      },
+      "models": {
+        "qwen3-coder-32b": {
+          "name": "Qwen3 Coder 32B via xplane",
+          "limit": {
+            "context": 131072,
+            "output": 8192
+          }
+        }
+      }
+    }
+  },
+  "model": "xplane-llmd/qwen3-coder-32b"
+}

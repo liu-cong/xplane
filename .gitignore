@@ -1,0 +1,16 @@
+# Binaries
+/bin/
+/xplane
+*.exe
+*.out
+*.test
+
+# Coverage
+coverage.out
+coverage.html
+
+# Editor and OS files
+.DS_Store
+*.swp
+.idea/
+.vscode/

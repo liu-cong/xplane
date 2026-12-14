@@ -1,0 +1,20 @@
+# Codex 0.175.0 configuration pointing at xplane's /v1/responses Sync-to-Async bridge.
+model = "qwen3-coder-32b"
+model_provider = "xplane"
+
+[model_providers.xplane]
+name = "xplane-llmd-async"
+base_url = "http://127.0.0.1:8080/v1"
+env_key = "XPLANE_API_KEY"
+wire_api = "responses"
+
+[model_providers.xplane.http_headers]
+X-Agent-Session-Id = "codex-session-01"
+X-Actor-Role = "tool-executor"
+Ate-Target-Actor = "default/codex-exec-01"
+
+[profiles.xplane]
+model = "qwen3-coder-32b"
+model_provider = "xplane"
+approval_policy = "on-request"
+sandbox_mode = "workspace-write"
