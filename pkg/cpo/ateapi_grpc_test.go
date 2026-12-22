@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -248,8 +249,9 @@ func TestATEAPIGRPCActorPlane_TLS_TokenRotation_And_ResourceExhausted(t *testing
 	}
 	fakeSrv.mu.Unlock()
 
-	// 3. codes.ResourceExhausted on ResumeActor maps to ErrResourceExhausted and
-	// NEVER trips resumeBreaker or suspendBreaker (even after 5x > threshold=2).
+	// 3. codes.ResourceExhausted on ResumeActor maps to ErrResourceExhausted,
+	// preserves the underlying gRPC status error via %w, and NEVER trips
+	// resumeBreaker or suspendBreaker (even after 5x > threshold=2).
 	fakeSrv.mu.Lock()
 	fakeSrv.resumeStatus = status.New(codes.ResourceExhausted, "worker pool oversubscribed")
 	fakeSrv.mu.Unlock()
@@ -257,6 +259,9 @@ func TestATEAPIGRPCActorPlane_TLS_TokenRotation_And_ResourceExhausted(t *testing
 		err := orch.actorPlane.ResumeActor(ctx, "bench/actor-42", actionReq)
 		if !errors.Is(err, ErrResourceExhausted) {
 			t.Fatalf("ResumeActor ResourceExhausted #%d = %v, want ErrResourceExhausted", i, err)
+		}
+		if st, ok := status.FromError(err); !ok || st.Code() != codes.ResourceExhausted {
+			t.Fatalf("ResumeActor status.FromError(%v) = (%v, %v), want codes.ResourceExhausted", err, st, ok)
 		}
 	}
 	m := orch.Metrics()
@@ -267,12 +272,14 @@ func TestATEAPIGRPCActorPlane_TLS_TokenRotation_And_ResourceExhausted(t *testing
 		t.Fatalf("ResourceExhausted affected suspendBreaker: %+v", m.SuspendBreaker)
 	}
 
-	// 4. codes.NotFound maps to ErrActorGone without tripping breakers.
+	// 4. codes.NotFound maps to ErrActorGone (preserving gRPC status) without tripping breakers.
 	fakeSrv.mu.Lock()
 	fakeSrv.suspendStatus = status.New(codes.NotFound, "actor not found")
 	fakeSrv.mu.Unlock()
 	if err := orch.actorPlane.SuspendActor(ctx, "bench/missing", actionReq); !errors.Is(err, ErrActorGone) {
 		t.Fatalf("SuspendActor NotFound = %v, want ErrActorGone", err)
+	} else if st, ok := status.FromError(err); !ok || st.Code() != codes.NotFound {
+		t.Fatalf("SuspendActor status.FromError(%v) = (%v, %v), want codes.NotFound", err, st, ok)
 	}
 	if m := orch.Metrics(); m.SuspendBreaker.State != policy.CircuitClosed {
 		t.Fatalf("NotFound tripped suspendBreaker: %+v", m.SuspendBreaker)
@@ -320,6 +327,11 @@ func TestATEAPIGRPCActorPlane_BoundaryValidation(t *testing.T) {
 		{name: "missing CA file", cfg: ATEAPIGRPCConfig{Endpoint: "127.0.0.1:443", CAFile: filepath.Join(tmpDir, "nope.crt")}},
 		{name: "missing token file", cfg: ATEAPIGRPCConfig{Endpoint: "127.0.0.1:443", CAFile: caPath, TokenFile: filepath.Join(tmpDir, "nope.tok")}},
 		{name: "client cert without key", cfg: ATEAPIGRPCConfig{Endpoint: "127.0.0.1:443", CAFile: caPath, ClientCertFile: caPath}},
+		{name: "empty host port-only endpoint", cfg: ATEAPIGRPCConfig{Endpoint: ":443", CAFile: caPath}},
+		{name: "empty host dns scheme", cfg: ATEAPIGRPCConfig{Endpoint: "dns:///", CAFile: caPath}},
+		{name: "empty host passthrough scheme", cfg: ATEAPIGRPCConfig{Endpoint: "passthrough:///", CAFile: caPath}},
+		{name: "empty host dns with authority", cfg: ATEAPIGRPCConfig{Endpoint: "dns://10.96.0.10:53/:443", CAFile: caPath}},
+		{name: "dns authority without slash", cfg: ATEAPIGRPCConfig{Endpoint: "dns://authority", CAFile: caPath}},
 	}
 	for _, tc := range cases {
 		tc := tc
@@ -329,5 +341,352 @@ func TestATEAPIGRPCActorPlane_BoundaryValidation(t *testing.T) {
 				t.Fatalf("NewATEAPIGRPCActorPlane(%s) err = %v, want ErrInvalidConfig", tc.name, err)
 			}
 		})
+	}
+}
+
+func TestExtractGRPCServerName(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		endpoint string
+		want     string
+	}{
+		{endpoint: "api.ate-system.svc:443", want: "api.ate-system.svc"},
+		{endpoint: "127.0.0.1:50051", want: "127.0.0.1"},
+		{endpoint: "[::1]:50051", want: "::1"},
+		{endpoint: "dns:///api.ate-system.svc:443", want: "api.ate-system.svc"},
+		{endpoint: "dns://10.96.0.10:53/api.ate-system.svc:443", want: "api.ate-system.svc"},
+		{endpoint: "passthrough:///api.ate-system.svc:443", want: "api.ate-system.svc"},
+		{endpoint: "passthrough://authority/api.ate-system.svc:443", want: "api.ate-system.svc"},
+		{endpoint: ":443", want: ""},
+		{endpoint: "dns:///", want: ""},
+		{endpoint: "passthrough:///", want: ""},
+		{endpoint: "dns://10.96.0.10:53/:443", want: ""},
+		{endpoint: "dns://authority", want: ""},
+	}
+	for _, tc := range cases {
+		if got := extractGRPCServerName(tc.endpoint); got != tc.want {
+			t.Errorf("extractGRPCServerName(%q) = %q, want %q", tc.endpoint, got, tc.want)
+		}
+	}
+}
+
+func generateTestMTLSArtifacts(t *testing.T, dir string) (caPath string, caPool *x509.CertPool, serverTLS tls.Certificate, clientCertPath, clientKeyPath string) {
+	t.Helper()
+
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("gen CA key: %v", err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "test-ate-mtls-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("create CA cert: %v", err)
+	}
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+	caPath = filepath.Join(dir, "ca.crt")
+	if err := os.WriteFile(caPath, caPEM, 0o600); err != nil {
+		t.Fatalf("write ca.crt: %v", err)
+	}
+	caPool = x509.NewCertPool()
+	caPool.AppendCertsFromPEM(caPEM)
+
+	srvKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("gen server key: %v", err)
+	}
+	srvTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "api.ate-system.svc"},
+		DNSNames:     []string{"localhost", "api.ate-system.svc"},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	srvDER, err := x509.CreateCertificate(rand.Reader, srvTmpl, caTmpl, &srvKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("create server cert: %v", err)
+	}
+	srvKeyDER, err := x509.MarshalECPrivateKey(srvKey)
+	if err != nil {
+		t.Fatalf("marshal server key: %v", err)
+	}
+	serverTLS, err = tls.X509KeyPair(
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srvDER}),
+		pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: srvKeyDER}),
+	)
+	if err != nil {
+		t.Fatalf("server X509KeyPair: %v", err)
+	}
+
+	cliKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("gen client key: %v", err)
+	}
+	cliTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(3),
+		Subject:      pkix.Name{CommonName: "xplane-client"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	cliDER, err := x509.CreateCertificate(rand.Reader, cliTmpl, caTmpl, &cliKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("create client cert: %v", err)
+	}
+	cliKeyDER, err := x509.MarshalECPrivateKey(cliKey)
+	if err != nil {
+		t.Fatalf("marshal client key: %v", err)
+	}
+	clientCertPath = filepath.Join(dir, "client.crt")
+	clientKeyPath = filepath.Join(dir, "client.key")
+	if err := os.WriteFile(clientCertPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cliDER}), 0o600); err != nil {
+		t.Fatalf("write client.crt: %v", err)
+	}
+	if err := os.WriteFile(clientKeyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: cliKeyDER}), 0o600); err != nil {
+		t.Fatalf("write client.key: %v", err)
+	}
+	return caPath, caPool, serverTLS, clientCertPath, clientKeyPath
+}
+
+func TestATEAPIGRPCActorPlane_TLSNegativeAndMTLS(t *testing.T) {
+	t.Parallel()
+
+	t.Run("RejectsUntrustedCA", func(t *testing.T) {
+		t.Parallel()
+
+		srvDir := t.TempDir()
+		_, serverCert := generateTestTLSArtifacts(t, srvDir)
+		otherCADir := t.TempDir()
+		untrustedCAPath, _ := generateTestTLSArtifacts(t, otherCADir)
+
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer ln.Close()
+
+		fakeSrv := &fakeATEControlServer{}
+		grpcSrv := grpc.NewServer(grpc.Creds(credentials.NewTLS(&tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			Certificates: []tls.Certificate{serverCert},
+		})))
+		ateapiv1.RegisterControlServer(grpcSrv, fakeSrv)
+		go func() { _ = grpcSrv.Serve(ln) }()
+		defer grpcSrv.Stop()
+
+		plane, err := NewATEAPIGRPCActorPlane(ATEAPIGRPCConfig{
+			Endpoint:   ln.Addr().String(),
+			CAFile:     untrustedCAPath,
+			ServerName: "api.ate-system.svc",
+			Timeout:    2 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewATEAPIGRPCActorPlane: %v", err)
+		}
+		defer plane.Close()
+
+		if err := plane.SuspendActor(context.Background(), "default/a-1", protocol.ActorActionRequest{}); err == nil {
+			t.Fatal("SuspendActor succeeded against untrusted CA, want TLS verification error")
+		}
+		fakeSrv.mu.Lock()
+		defer fakeSrv.mu.Unlock()
+		if len(fakeSrv.suspendReqs) != 0 {
+			t.Fatalf("server received %d requests despite untrusted CA", len(fakeSrv.suspendReqs))
+		}
+	})
+
+	t.Run("RejectsWrongServerName", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		caPath, serverCert := generateTestTLSArtifacts(t, dir)
+
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer ln.Close()
+
+		fakeSrv := &fakeATEControlServer{}
+		grpcSrv := grpc.NewServer(grpc.Creds(credentials.NewTLS(&tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			Certificates: []tls.Certificate{serverCert},
+		})))
+		ateapiv1.RegisterControlServer(grpcSrv, fakeSrv)
+		go func() { _ = grpcSrv.Serve(ln) }()
+		defer grpcSrv.Stop()
+
+		plane, err := NewATEAPIGRPCActorPlane(ATEAPIGRPCConfig{
+			Endpoint:   ln.Addr().String(),
+			CAFile:     caPath,
+			ServerName: "wrong-host.invalid",
+			Timeout:    2 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewATEAPIGRPCActorPlane: %v", err)
+		}
+		defer plane.Close()
+
+		if err := plane.SuspendActor(context.Background(), "default/a-1", protocol.ActorActionRequest{}); err == nil {
+			t.Fatal("SuspendActor succeeded with mismatched ServerName, want TLS hostname verification error")
+		}
+		fakeSrv.mu.Lock()
+		defer fakeSrv.mu.Unlock()
+		if len(fakeSrv.suspendReqs) != 0 {
+			t.Fatalf("server received %d requests despite wrong ServerName", len(fakeSrv.suspendReqs))
+		}
+	})
+
+	t.Run("MTLSClientCertRequiredAndVerified", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		caPath, caPool, serverCert, clientCertPath, clientKeyPath := generateTestMTLSArtifacts(t, dir)
+
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer ln.Close()
+
+		fakeSrv := &fakeATEControlServer{}
+		grpcSrv := grpc.NewServer(grpc.Creds(credentials.NewTLS(&tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			Certificates: []tls.Certificate{serverCert},
+			ClientAuth:   tls.RequireAndVerifyClientCert,
+			ClientCAs:    caPool,
+		})))
+		ateapiv1.RegisterControlServer(grpcSrv, fakeSrv)
+		go func() { _ = grpcSrv.Serve(ln) }()
+		defer grpcSrv.Stop()
+
+		// Without client cert -> must fail handshake.
+		planeNoCert, err := NewATEAPIGRPCActorPlane(ATEAPIGRPCConfig{
+			Endpoint:   ln.Addr().String(),
+			CAFile:     caPath,
+			ServerName: "api.ate-system.svc",
+			Timeout:    2 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewATEAPIGRPCActorPlane(no cert): %v", err)
+		}
+		defer planeNoCert.Close()
+		if err := planeNoCert.SuspendActor(context.Background(), "default/a-no-cert", protocol.ActorActionRequest{}); err == nil {
+			t.Fatal("SuspendActor without client cert succeeded against mTLS server")
+		}
+
+		// With valid client cert + key -> must succeed.
+		planeMTLS, err := NewATEAPIGRPCActorPlane(ATEAPIGRPCConfig{
+			Endpoint:       ln.Addr().String(),
+			CAFile:         caPath,
+			ClientCertFile: clientCertPath,
+			ClientKeyFile:  clientKeyPath,
+			ServerName:     "api.ate-system.svc",
+			Timeout:        2 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewATEAPIGRPCActorPlane(mTLS): %v", err)
+		}
+		defer planeMTLS.Close()
+
+		if err := planeMTLS.SuspendActor(context.Background(), "default/a-mtls", protocol.ActorActionRequest{}); err != nil {
+			t.Fatalf("mTLS SuspendActor failed: %v", err)
+		}
+		if err := planeMTLS.ResumeActor(context.Background(), "default/a-mtls", protocol.ActorActionRequest{}); err != nil {
+			t.Fatalf("mTLS ResumeActor failed: %v", err)
+		}
+		fakeSrv.mu.Lock()
+		defer fakeSrv.mu.Unlock()
+		if len(fakeSrv.suspendReqs) != 1 || len(fakeSrv.resumeReqs) != 1 {
+			t.Fatalf("mTLS RPC counts = (suspend=%d, resume=%d), want (1, 1)", len(fakeSrv.suspendReqs), len(fakeSrv.resumeReqs))
+		}
+	})
+}
+
+func TestATEAPIGRPCActorPlane_WakeURLTemplate_PropagatesTimeoutAndOnFailOpen(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	caPath, _ := generateTestTLSArtifacts(t, dir)
+
+	blockCh := make(chan struct{})
+	defer close(blockCh)
+	slowWakeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-blockCh:
+		case <-r.Context().Done():
+		}
+	}))
+	defer slowWakeSrv.Close()
+
+	var failOpenCount atomic.Int32
+	plane, err := NewATEAPIGRPCActorPlane(ATEAPIGRPCConfig{
+		Endpoint:        "127.0.0.1:443",
+		CAFile:          caPath,
+		WakeURLTemplate: slowWakeSrv.URL + "/wake/%s/%s",
+		Timeout:         80 * time.Millisecond,
+		OnFailOpen: func() {
+			failOpenCount.Add(1)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewATEAPIGRPCActorPlane: %v", err)
+	}
+	defer plane.Close()
+
+	start := time.Now()
+	err = plane.ResumeActor(context.Background(), "bench/actor-1", protocol.ActorActionRequest{})
+	elapsed := time.Since(start)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("ResumeActor wake timeout err = %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("ResumeActor did not honor Timeout=80ms (took %v)", elapsed)
+	}
+	if got := failOpenCount.Load(); got != 1 {
+		t.Fatalf("OnFailOpen calls = %d, want 1", got)
+	}
+}
+
+func TestNew_ClosesATEAPIGRPCConnOnInitPlanesError(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	caPath, _ := generateTestTLSArtifacts(t, dir)
+
+	inferSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer inferSrv.Close()
+
+	// Valid ateapi-grpc ActorPlane, invalid SessionControlURL triggers initPlanes error
+	// after ATEAPIGRPCActorPlane was constructed.
+	orch, err := New(Config{
+		InferGatewayURL:   inferSrv.URL,
+		InferMode:         InferModeDirectSync,
+		ActorBackend:      ActorBackendATEAPIGRPC,
+		ATEEndpoint:       "127.0.0.1:443",
+		ATECAFile:         caPath,
+		KVBackend:         KVBackendSessionControl,
+		SessionControlURL: "://bad-url",
+	})
+	if !errors.Is(err, protocol.ErrInvalidConfig) {
+		t.Fatalf("New with invalid SessionControlURL err = %v, want ErrInvalidConfig", err)
+	}
+	if orch != nil {
+		orch.Close()
+		t.Fatal("expected nil orchestrator on initPlanes failure")
 	}
 }

@@ -162,10 +162,11 @@ type inferRoute struct {
 }
 
 type frame1Route struct {
-	token     string
-	origURL   string
-	sessionID string
-	createdAt time.Time
+	token       string
+	origURL     string
+	sessionID   string
+	activeEpoch *atomic.Uint64
+	createdAt   time.Time
 }
 
 type toolRoute struct {
@@ -613,6 +614,11 @@ func New(cfg Config) (*CrossPlaneOrchestrator, error) {
 	}
 
 	if err := o.initPlanes(cfg, ctrlHelper); err != nil {
+		if cfg.ActorPlane == nil {
+			if closer, ok := o.actorPlane.(io.Closer); ok {
+				_ = closer.Close()
+			}
+		}
 		cancel()
 		eng.Close()
 		return nil, err
@@ -1545,14 +1551,18 @@ func (o *CrossPlaneOrchestrator) handleSyncInfer(w http.ResponseWriter, r *http.
 	}
 	asyncReq.ActorID = beginRes.ActorID
 
+	var activeEpoch atomic.Uint64
+	activeEpoch.Store(beginRes.Epoch)
+
 	if !beginRes.Untracked && o.engine.Flags().Frame1ToolPrewarm {
 		frame1RouteID = newRandomHex(16)
 		frame1Token := newRandomHex(16)
 		o.routeMu.Lock()
 		o.frame1Routes[frame1RouteID] = &frame1Route{
-			token:     frame1Token,
-			sessionID: asyncReq.SessionID,
-			createdAt: o.now(),
+			token:       frame1Token,
+			sessionID:   asyncReq.SessionID,
+			activeEpoch: &activeEpoch,
+			createdAt:   o.now(),
 		}
 		o.routeMu.Unlock()
 		frame1CB = selfBase + "/v1/callbacks/frame1?route_id=" + frame1RouteID + "&token=" + frame1Token
@@ -1727,7 +1737,7 @@ func (o *CrossPlaneOrchestrator) handleSyncInfer(w http.ResponseWriter, r *http.
 			o.engine.EndLLMRequest(asyncReq.SessionID, fr, func(aID string, done chan struct{}) {
 				o.executeStopGraceSuspend(asyncReq.SessionID, aID, done, asyncReq.TurnIndex)
 			})
-			o.maybeTriggerResponsePlaneB(asyncReq.SessionID, beginRes.Epoch, asyncReq.TurnIndex, resHdrs, ResponseCompleteHints{}, res.RawBody)
+			o.maybeTriggerResponsePlaneB(asyncReq.SessionID, activeEpoch.Load(), asyncReq.TurnIndex, resHdrs, ResponseCompleteHints{}, res.RawBody)
 			o.triggerActorPrewarm(o.ctx, asyncReq.SessionID, true, "demand_wake_on_complete", asyncReq.TurnIndex, callID)
 		}()
 
@@ -1821,7 +1831,7 @@ func (o *CrossPlaneOrchestrator) handleSyncInfer(w http.ResponseWriter, r *http.
 		if res.KVTierAfter.Valid() {
 			o.engine.MarkKVTier(asyncReq.SessionID, res.KVTierAfter)
 		}
-		o.maybeTriggerResponsePlaneB(asyncReq.SessionID, beginRes.Epoch, asyncReq.TurnIndex, stringMapToHeader(res.Headers), ResponseCompleteHints{}, res.RawBody)
+		o.maybeTriggerResponsePlaneB(asyncReq.SessionID, activeEpoch.Load(), asyncReq.TurnIndex, stringMapToHeader(res.Headers), ResponseCompleteHints{}, res.RawBody)
 	}
 
 	httpStatus := mapAsyncStatusCode(res)
@@ -2155,49 +2165,37 @@ func inferFinishReasonFromSSE(raw []byte) string {
 	lastReason := ""
 	sawToolCall := false
 	sawOutput := false
-	var currentEvent string
-	for _, rawLine := range bytes.Split(raw, []byte("\n")) {
-		line := strings.TrimRight(string(rawLine), "\r")
-		switch {
-		case line == "":
-			currentEvent = ""
-		case strings.HasPrefix(line, "event:"):
-			currentEvent = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
-		case strings.HasPrefix(line, "data:"):
-			data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-			if data == "" || data == "[DONE]" {
-				continue
-			}
-			if _, ok := detectSSEFrame1ToolCall(currentEvent, []byte(data)); ok {
-				sawToolCall = true
-			}
-			var chunk struct {
-				Type    string `json:"type"`
-				Choices []struct {
-					FinishReason string `json:"finish_reason"`
-				} `json:"choices"`
-				Response struct {
-					Output []struct {
-						Type string `json:"type"`
-					} `json:"output"`
-				} `json:"response"`
-			}
-			if json.Unmarshal([]byte(data), &chunk) != nil {
-				continue
-			}
-			if len(chunk.Choices) > 0 && chunk.Choices[0].FinishReason != "" {
-				lastReason = chunk.Choices[0].FinishReason
-			}
-			if chunk.Type == "response.completed" || currentEvent == "response.completed" {
-				for _, item := range chunk.Response.Output {
-					sawOutput = true
-					if item.Type == "function_call" {
-						sawToolCall = true
-					}
+	forEachSSEEvent(raw, func(currentEvent string, data []byte) bool {
+		if _, ok := detectSSEFrame1ToolCall(currentEvent, data); ok {
+			sawToolCall = true
+		}
+		var chunk struct {
+			Type    string `json:"type"`
+			Choices []struct {
+				FinishReason string `json:"finish_reason"`
+			} `json:"choices"`
+			Response struct {
+				Output []struct {
+					Type string `json:"type"`
+				} `json:"output"`
+			} `json:"response"`
+		}
+		if json.Unmarshal(data, &chunk) != nil {
+			return true
+		}
+		if len(chunk.Choices) > 0 && chunk.Choices[0].FinishReason != "" {
+			lastReason = chunk.Choices[0].FinishReason
+		}
+		if chunk.Type == "response.completed" || currentEvent == "response.completed" {
+			for _, item := range chunk.Response.Output {
+				sawOutput = true
+				if item.Type == "function_call" {
+					sawToolCall = true
 				}
 			}
 		}
-	}
+		return true
+	})
 	if lastReason != "" {
 		return lastReason
 	}
@@ -2655,11 +2653,15 @@ func (o *CrossPlaneOrchestrator) handleFrame1Callback(w http.ResponseWriter, r *
 	}
 	sessionID := rt.sessionID
 	origURL := rt.origURL
+	activeEpoch := rt.activeEpoch
 	delete(o.frame1Routes, routeID)
 	o.routeMu.Unlock()
 
 	// Always resolve session and actor from server-side state; ignore body actor_id.
 	dec := o.engine.OnFrame1ToolCall(sessionID, notif.Stateful)
+	if activeEpoch != nil && dec.Epoch > 0 {
+		activeEpoch.Store(dec.Epoch)
+	}
 	if dec.SkippedStateless {
 		o.statelessPrewarmsSkipped.Add(1)
 	} else if dec.ShouldPrewarm {

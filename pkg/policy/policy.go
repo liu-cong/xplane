@@ -477,6 +477,7 @@ type PrewarmDecision struct {
 	ActorID          string
 	Epoch            uint64
 	WaitSuspend      chan struct{}
+	WaitPrewarm      chan struct{}
 	Done             chan struct{}
 	SkippedStateless bool
 	SkippedRole      bool
@@ -1015,7 +1016,7 @@ func (e *Engine) ClaimActorPrewarm(sessionID string, hasCallID bool) PrewarmDeci
 		return PrewarmDecision{SkippedRole: true}
 	}
 	if s.prewarmDone != nil {
-		return PrewarmDecision{}
+		return PrewarmDecision{WaitPrewarm: s.prewarmDone}
 	}
 	if s.actorState == protocol.ActorStateRunning && s.suspendDone == nil {
 		return PrewarmDecision{}

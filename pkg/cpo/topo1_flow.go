@@ -559,6 +559,17 @@ func (o *CrossPlaneOrchestrator) triggerActorPrewarm(
 	callID string,
 ) {
 	dec := o.engine.ClaimActorPrewarm(sessionID, replayOwned)
+	if !dec.ShouldPrewarm && dec.WaitPrewarm != nil {
+		select {
+		case <-dec.WaitPrewarm:
+		case <-ctx.Done():
+			return
+		}
+		// Re-claim once in case the in-flight prewarm (for example mid-stream
+		// Frame-1 retrying transient ResourceExhausted) failed and left the
+		// actor suspended.
+		dec = o.engine.ClaimActorPrewarm(sessionID, replayOwned)
+	}
 	if !dec.ShouldPrewarm {
 		return
 	}
@@ -654,51 +665,43 @@ func responseHasToolCalls(contentType string, rawBody []byte) bool {
 		return false
 	}
 	if isAlreadySSE(contentType, rawBody) {
-		var currentEvent string
-		for _, rawLine := range bytes.Split(rawBody, []byte("\n")) {
-			line := strings.TrimRight(string(rawLine), "\r")
-			switch {
-			case line == "":
-				currentEvent = ""
-			case strings.HasPrefix(line, "event:"):
-				currentEvent = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
-			case strings.HasPrefix(line, "data:"):
-				data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-				if data == "" || data == "[DONE]" {
-					continue
+		found := false
+		forEachSSEEvent(rawBody, func(currentEvent string, data []byte) bool {
+			if _, ok := detectSSEFrame1ToolCall(currentEvent, data); ok {
+				found = true
+				return false
+			}
+			var chunk struct {
+				Type    string `json:"type"`
+				Choices []struct {
+					FinishReason string `json:"finish_reason"`
+				} `json:"choices"`
+				Response struct {
+					Output []struct {
+						Type string `json:"type"`
+					} `json:"output"`
+				} `json:"response"`
+			}
+			if json.Unmarshal(data, &chunk) != nil {
+				return true
+			}
+			for _, ch := range chunk.Choices {
+				if ch.FinishReason == "tool_calls" {
+					found = true
+					return false
 				}
-				if _, ok := detectSSEFrame1ToolCall(currentEvent, []byte(data)); ok {
-					return true
-				}
-				var chunk struct {
-					Type    string `json:"type"`
-					Choices []struct {
-						FinishReason string `json:"finish_reason"`
-					} `json:"choices"`
-					Response struct {
-						Output []struct {
-							Type string `json:"type"`
-						} `json:"output"`
-					} `json:"response"`
-				}
-				if json.Unmarshal([]byte(data), &chunk) != nil {
-					continue
-				}
-				for _, ch := range chunk.Choices {
-					if ch.FinishReason == "tool_calls" {
-						return true
-					}
-				}
-				if chunk.Type == "response.completed" || currentEvent == "response.completed" {
-					for _, item := range chunk.Response.Output {
-						if item.Type == "function_call" {
-							return true
-						}
+			}
+			if chunk.Type == "response.completed" || currentEvent == "response.completed" {
+				for _, item := range chunk.Response.Output {
+					if item.Type == "function_call" {
+						found = true
+						return false
 					}
 				}
 			}
-		}
-		return false
+			return true
+		})
+		return found
 	}
 
 	var resp struct {

@@ -133,6 +133,9 @@ func NewATEAPIGRPCActorPlane(cfg ATEAPIGRPCConfig) (*ATEAPIGRPCActorPlane, error
 	if serverName == "" {
 		serverName = extractGRPCServerName(endpoint)
 	}
+	if serverName == "" {
+		return nil, fmt.Errorf("%w: ateapi-grpc requires a non-empty TLS server name (set --ate-server-name or include host in endpoint %q)", protocol.ErrInvalidConfig, endpoint)
+	}
 
 	tokenFile := strings.TrimSpace(cfg.TokenFile)
 	if tokenFile == "" {
@@ -190,6 +193,16 @@ func NewATEAPIGRPCActorPlane(cfg ATEAPIGRPCConfig) (*ATEAPIGRPCActorPlane, error
 	if onFailOpen == nil {
 		onFailOpen = ctrl.onFailOpen
 	}
+	if ctrl.timeout == 0 {
+		ctrl.timeout = cfg.Timeout
+	}
+	if ctrl.onFailOpen == nil {
+		ctrl.onFailOpen = onFailOpen
+	}
+	timeout := cfg.Timeout
+	if timeout == 0 {
+		timeout = ctrl.timeout
+	}
 
 	return &ATEAPIGRPCActorPlane{
 		endpoint:        endpoint,
@@ -201,7 +214,7 @@ func NewATEAPIGRPCActorPlane(cfg ATEAPIGRPCConfig) (*ATEAPIGRPCActorPlane, error
 		resumeBreaker:   resumeBreaker,
 		ctrl:            ctrl,
 		onFailOpen:      onFailOpen,
-		timeout:         cfg.Timeout,
+		timeout:         timeout,
 	}, nil
 }
 
@@ -217,6 +230,10 @@ func (p *ATEAPIGRPCActorPlane) Close() error {
 }
 
 func buildATEGRPCTLSConfig(caFile, clientCert, clientKey, serverName string) (*tls.Config, error) {
+	serverName = strings.TrimSpace(serverName)
+	if serverName == "" {
+		return nil, fmt.Errorf("%w: ateapi-grpc TLS server name must not be empty", protocol.ErrInvalidConfig)
+	}
 	tlsCfg := &tls.Config{
 		MinVersion: tls.VersionTLS12,
 		ServerName: serverName,
@@ -238,6 +255,13 @@ func buildATEGRPCTLSConfig(caFile, clientCert, clientKey, serverName string) (*t
 			if len(cs.PeerCertificates) == 0 {
 				return errors.New("ateapi-grpc: server presented no TLS certificate")
 			}
+			dnsName := serverName
+			if dnsName == "" {
+				dnsName = strings.TrimSpace(cs.ServerName)
+			}
+			if dnsName == "" {
+				return errors.New("ateapi-grpc: refusing TLS connection with empty server name")
+			}
 			intermediates := x509.NewCertPool()
 			for _, cert := range cs.PeerCertificates[1:] {
 				intermediates.AddCert(cert)
@@ -245,7 +269,7 @@ func buildATEGRPCTLSConfig(caFile, clientCert, clientKey, serverName string) (*t
 			_, err = cs.PeerCertificates[0].Verify(x509.VerifyOptions{
 				Roots:         pool,
 				Intermediates: intermediates,
-				DNSName:       serverName,
+				DNSName:       dnsName,
 			})
 			return err
 		}
@@ -280,14 +304,29 @@ func loadCertPoolFromFile(path string) (*x509.CertPool, error) {
 
 func extractGRPCServerName(endpoint string) string {
 	target := strings.TrimSpace(endpoint)
-	for _, prefix := range []string{"dns:///", "passthrough:///"} {
-		if strings.HasPrefix(target, prefix) {
-			target = strings.TrimPrefix(target, prefix)
+	for _, scheme := range []string{"dns://", "passthrough://"} {
+		if strings.HasPrefix(target, scheme) {
+			rest := strings.TrimPrefix(target, scheme)
+			idx := strings.IndexByte(rest, '/')
+			if idx < 0 {
+				return ""
+			}
+			target = rest[idx+1:]
 			break
 		}
 	}
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return ""
+	}
 	if host, _, err := net.SplitHostPort(target); err == nil {
-		return host
+		return strings.TrimSpace(host)
+	}
+	if net.ParseIP(target) != nil {
+		return target
+	}
+	if strings.ContainsAny(target, "/:") {
+		return ""
 	}
 	return target
 }
@@ -375,9 +414,9 @@ func (p *ATEAPIGRPCActorPlane) invokeGuarded(
 			if cb != nil {
 				cb.ReleaseProbe(gen)
 			}
-			return fmt.Errorf("%w: %v", ErrActorGone, err)
+			return fmt.Errorf("%w: %w", ErrActorGone, err)
 		case codes.ResourceExhausted:
-			wrapped := fmt.Errorf("%w: %v", ErrResourceExhausted, err)
+			wrapped := fmt.Errorf("%w: %w", ErrResourceExhausted, err)
 			if exemptResourceExhausted {
 				if cb != nil {
 					cb.ReleaseProbe(gen)
