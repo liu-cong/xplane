@@ -1,12 +1,15 @@
 package cpo
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -233,6 +236,332 @@ func TestSplitBreakers_ResumeResourceExhaustedExempt_AndIndependentFailure(t *te
 		}
 		if err := plane.SuspendActor(context.Background(), "default/a-1", protocol.ActorActionRequest{}); err != nil {
 			t.Fatalf("kubectl suspend failed: %v", err)
+		}
+	})
+}
+
+func TestTopo1_StreamingSSE_Frame1WakeMidStream_AndExactReplay(t *testing.T) {
+	t.Parallel()
+
+	t.Run("ChatCompletions_SSE_Frame1WakesBeforeDONE_ExactReplay", func(t *testing.T) {
+		t.Parallel()
+
+		chunk1 := "data: {\"id\":\"chatcmpl-f1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Running tool...\"},\"finish_reason\":null}]}\n\n"
+		chunk2 := "data: {\"id\":\"chatcmpl-f1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"\"}}]},\"finish_reason\":null}]}\n\n"
+		chunk3 := "data: {\"id\":\"chatcmpl-f1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}}]},\"finish_reason\":null}]}\n\n"
+		chunk4 := "data: {\"id\":\"chatcmpl-f1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+		wantSSE := chunk1 + chunk2 + chunk3 + chunk4
+
+		releaseTail := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releaseTail) }) }
+		var sawStreamTrue atomic.Bool
+		var doneSent atomic.Bool
+
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			var req map[string]any
+			if json.Unmarshal(raw, &req) == nil {
+				if v, ok := req["stream"].(bool); ok && v {
+					sawStreamTrue.Store(true)
+				}
+			}
+			flusher := w.(http.Flusher)
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, chunk1)
+			flusher.Flush()
+			_, _ = io.WriteString(w, chunk2)
+			flusher.Flush()
+			<-releaseTail
+			_, _ = io.WriteString(w, chunk3)
+			flusher.Flush()
+			_, _ = io.WriteString(w, chunk4)
+			flusher.Flush()
+			doneSent.Store(true)
+		}))
+		defer upstream.Close()
+		defer release()
+
+		pred := newFixedPredictorServer(t, 2000)
+		defer pred.Close()
+
+		actorRec := newRecordingActorPlane()
+		flags := policy.DefaultOptimizationFlags()
+		flags.InActorReplay = true
+		flags.PrewarmMode = protocol.PrewarmModeFrame1
+		flags.SuspendThresholdMs = 500
+
+		orch, err := New(Config{
+			InferGatewayURL:   upstream.URL,
+			InferMode:         InferModeDirectSync,
+			RouterPluginURL:   pred.URL,
+			ActorPlane:        actorRec,
+			KVBackend:         KVBackendSessionControl,
+			SessionControlURL: upstream.URL,
+			Flags:             flags,
+			SyncTimeout:       10 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer orch.Close()
+
+		dataSrv := httptest.NewServer(orch.DataHandler())
+		defer dataSrv.Close()
+
+		payload := `{"session_id":"s-sse-chat","model":"qwen3","stream":true,"messages":[{"role":"user","content":"run ls"}]}`
+		req1, _ := http.NewRequest(http.MethodPost, dataSrv.URL+"/v1/chat/completions", strings.NewReader(payload))
+		req1.Header.Set("Content-Type", "application/json")
+		req1.Header.Set(protocol.HeaderTargetActor, "default/actor-sse")
+		req1.Header.Set(protocol.HeaderAgentCallID, "sse-chat:1:1")
+
+		resp1, err := http.DefaultClient.Do(req1)
+		if err != nil {
+			t.Fatalf("initial detach request: %v", err)
+		}
+		_ = resp1.Body.Close()
+		if resp1.StatusCode != http.StatusServiceUnavailable || resp1.Header.Get(protocol.HeaderCPOSuspended) != "true" {
+			t.Fatalf("detach response = %d X-CPO-Suspended=%q, want 503 true", resp1.StatusCode, resp1.Header.Get(protocol.HeaderCPOSuspended))
+		}
+
+		// Frame-1 MUST wake the suspended actor mid-stream BEFORE [DONE] is sent!
+		select {
+		case reason := <-actorRec.resumeCh:
+			if reason != "topo1_sse_frame1_prewarm" {
+				t.Fatalf("mid-stream wake reason = %q, want topo1_sse_frame1_prewarm", reason)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("OnFrame1ToolCall did not trigger ResumeActor mid-stream before [DONE]")
+		}
+		if doneSent.Load() {
+			t.Fatal("ResumeActor fired only after [DONE] instead of mid-stream")
+		}
+		if !sawStreamTrue.Load() {
+			t.Fatal("upstream did not receive stream: true")
+		}
+
+		// Now let upstream emit the decode tail and [DONE].
+		release()
+
+		// Replay request MUST return byte-for-byte identical SSE stream with Content-Type: text/event-stream.
+		reqReplay, _ := http.NewRequest(http.MethodPost, dataSrv.URL+"/v1/chat/completions", strings.NewReader(payload))
+		reqReplay.Header.Set("Content-Type", "application/json")
+		reqReplay.Header.Set(protocol.HeaderTargetActor, "default/actor-sse")
+		reqReplay.Header.Set(protocol.HeaderAgentCallID, "sse-chat:1:1")
+
+		respReplay, err := http.DefaultClient.Do(reqReplay)
+		if err != nil {
+			t.Fatalf("replay request: %v", err)
+		}
+		gotBody, _ := io.ReadAll(respReplay.Body)
+		_ = respReplay.Body.Close()
+
+		if respReplay.StatusCode != http.StatusOK {
+			t.Fatalf("replay status = %d, want 200", respReplay.StatusCode)
+		}
+		if respReplay.Header.Get(protocol.HeaderCPOReplayHit) != "true" {
+			t.Fatalf("replay hit header = %q, want true", respReplay.Header.Get(protocol.HeaderCPOReplayHit))
+		}
+		if !strings.HasPrefix(respReplay.Header.Get("Content-Type"), "text/event-stream") {
+			t.Fatalf("replay Content-Type = %q, want text/event-stream", respReplay.Header.Get("Content-Type"))
+		}
+		if !bytes.Equal(gotBody, []byte(wantSSE)) {
+			t.Fatalf("replayed SSE bytes differ:\ngot:  %q\nwant: %q", string(gotBody), wantSSE)
+		}
+
+		// Ensure demand_wake_on_complete did NOT issue a duplicate ResumeActor.
+		waitUntil(t, time.Second, func() bool {
+			snap, ok := orch.engine.GetSession("s-sse-chat")
+			return ok && snap.InFlightLLM == 0
+		}, "inFlightLLM drained")
+		if susp, res := actorRec.counts(); susp != 1 || res != 1 {
+			t.Fatalf("actor lifecycle counts = (suspend=%d, resume=%d), want (1, 1)", susp, res)
+		}
+	})
+
+	t.Run("ResponsesAPI_SSE_Frame1WakesBeforeCompleted_ExactReplay", func(t *testing.T) {
+		t.Parallel()
+
+		part1 := "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\"}}\n\n"
+		part2 := "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"name\":\"exec_command\",\"call_id\":\"call_42\",\"arguments\":\"\"}}\n\n"
+		part3 := "event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"{\\\"cmd\\\":\\\"pwd\\\"}\"}\n\n" +
+			"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"output\":[{\"id\":\"fc_1\",\"type\":\"function_call\",\"name\":\"exec_command\",\"arguments\":\"{\\\"cmd\\\":\\\"pwd\\\"}\"}]}}\n\n"
+		wantSSE := part1 + part2 + part3
+
+		releaseTail := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releaseTail) }) }
+		var doneSent atomic.Bool
+
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			flusher := w.(http.Flusher)
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, part1)
+			flusher.Flush()
+			_, _ = io.WriteString(w, part2)
+			flusher.Flush()
+			<-releaseTail
+			_, _ = io.WriteString(w, part3)
+			flusher.Flush()
+			doneSent.Store(true)
+		}))
+		defer upstream.Close()
+		defer release()
+
+		pred := newFixedPredictorServer(t, 2000)
+		defer pred.Close()
+
+		actorRec := newRecordingActorPlane()
+		flags := policy.DefaultOptimizationFlags()
+		flags.InActorReplay = true
+		flags.PrewarmMode = protocol.PrewarmModeFrame1
+		flags.SuspendThresholdMs = 500
+
+		orch, err := New(Config{
+			InferGatewayURL:   upstream.URL,
+			InferMode:         InferModeDirectSync,
+			RouterPluginURL:   pred.URL,
+			ActorPlane:        actorRec,
+			KVBackend:         KVBackendSessionControl,
+			SessionControlURL: upstream.URL,
+			Flags:             flags,
+			SyncTimeout:       10 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer orch.Close()
+
+		dataSrv := httptest.NewServer(orch.DataHandler())
+		defer dataSrv.Close()
+
+		payload := `{"session_id":"s-sse-resp","model":"gpt-5","stream":true,"input":"run pwd"}`
+		req1, _ := http.NewRequest(http.MethodPost, dataSrv.URL+"/v1/responses", strings.NewReader(payload))
+		req1.Header.Set("Content-Type", "application/json")
+		req1.Header.Set(protocol.HeaderTargetActor, "default/actor-resp")
+		req1.Header.Set(protocol.HeaderAgentCallID, "sse-resp:1:1")
+
+		resp1, err := http.DefaultClient.Do(req1)
+		if err != nil {
+			t.Fatalf("detach responses request: %v", err)
+		}
+		_ = resp1.Body.Close()
+		if resp1.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("detach status = %d, want 503", resp1.StatusCode)
+		}
+
+		select {
+		case reason := <-actorRec.resumeCh:
+			if reason != "topo1_sse_frame1_prewarm" {
+				t.Fatalf("Responses API wake reason = %q, want topo1_sse_frame1_prewarm", reason)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Responses API Frame-1 did not wake actor before response.completed")
+		}
+		if doneSent.Load() {
+			t.Fatal("Responses API ResumeActor fired after completion instead of mid-stream")
+		}
+
+		release()
+
+		reqReplay, _ := http.NewRequest(http.MethodPost, dataSrv.URL+"/v1/responses", strings.NewReader(payload))
+		reqReplay.Header.Set("Content-Type", "application/json")
+		reqReplay.Header.Set(protocol.HeaderTargetActor, "default/actor-resp")
+		reqReplay.Header.Set(protocol.HeaderAgentCallID, "sse-resp:1:1")
+
+		respReplay, err := http.DefaultClient.Do(reqReplay)
+		if err != nil {
+			t.Fatalf("replay responses request: %v", err)
+		}
+		gotBody, _ := io.ReadAll(respReplay.Body)
+		_ = respReplay.Body.Close()
+
+		if respReplay.StatusCode != http.StatusOK || !strings.HasPrefix(respReplay.Header.Get("Content-Type"), "text/event-stream") {
+			t.Fatalf("replay status=%d ct=%q, want 200 text/event-stream", respReplay.StatusCode, respReplay.Header.Get("Content-Type"))
+		}
+		if !bytes.Equal(gotBody, []byte(wantSSE)) {
+			t.Fatalf("Responses API replayed SSE differs:\ngot:  %q\nwant: %q", string(gotBody), wantSSE)
+		}
+	})
+
+	t.Run("NonStreaming_StreamFalse_StillWorksCleanly", func(t *testing.T) {
+		t.Parallel()
+
+		wantJSON := `{"id":"chatcmpl-nonstream","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"plain json ok"},"finish_reason":"stop"}]}`
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, wantJSON)
+		}))
+		defer upstream.Close()
+
+		pred := newFixedPredictorServer(t, 2000)
+		defer pred.Close()
+
+		actorRec := newRecordingActorPlane()
+		flags := policy.DefaultOptimizationFlags()
+		flags.InActorReplay = true
+		flags.PrewarmMode = protocol.PrewarmModeFrame1
+		flags.SuspendThresholdMs = 500
+
+		orch, err := New(Config{
+			InferGatewayURL:   upstream.URL,
+			InferMode:         InferModeDirectSync,
+			RouterPluginURL:   pred.URL,
+			ActorPlane:        actorRec,
+			KVBackend:         KVBackendSessionControl,
+			SessionControlURL: upstream.URL,
+			Flags:             flags,
+			SyncTimeout:       10 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer orch.Close()
+
+		dataSrv := httptest.NewServer(orch.DataHandler())
+		defer dataSrv.Close()
+
+		payload := `{"session_id":"s-nonstream","model":"qwen3","stream":false,"messages":[{"role":"user","content":"hello"}]}`
+		req1, _ := http.NewRequest(http.MethodPost, dataSrv.URL+"/v1/chat/completions", strings.NewReader(payload))
+		req1.Header.Set("Content-Type", "application/json")
+		req1.Header.Set(protocol.HeaderTargetActor, "default/actor-json")
+		req1.Header.Set(protocol.HeaderAgentCallID, "nonstream:1:1")
+
+		resp1, err := http.DefaultClient.Do(req1)
+		if err != nil {
+			t.Fatalf("detach non-stream: %v", err)
+		}
+		_ = resp1.Body.Close()
+		if resp1.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("detach status = %d, want 503", resp1.StatusCode)
+		}
+
+		// Must wake via demand_wake_on_complete when non-streaming JSON completes.
+		select {
+		case <-actorRec.resumeCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("non-streaming actor was not woken on completion")
+		}
+
+		reqReplay, _ := http.NewRequest(http.MethodPost, dataSrv.URL+"/v1/chat/completions", strings.NewReader(payload))
+		reqReplay.Header.Set("Content-Type", "application/json")
+		reqReplay.Header.Set(protocol.HeaderTargetActor, "default/actor-json")
+		reqReplay.Header.Set(protocol.HeaderAgentCallID, "nonstream:1:1")
+
+		respReplay, err := http.DefaultClient.Do(reqReplay)
+		if err != nil {
+			t.Fatalf("replay non-stream: %v", err)
+		}
+		gotBody, _ := io.ReadAll(respReplay.Body)
+		_ = respReplay.Body.Close()
+
+		if respReplay.StatusCode != http.StatusOK || !strings.HasPrefix(respReplay.Header.Get("Content-Type"), "application/json") {
+			t.Fatalf("non-stream replay status=%d ct=%q, want 200 application/json", respReplay.StatusCode, respReplay.Header.Get("Content-Type"))
+		}
+		if string(gotBody) != wantJSON {
+			t.Fatalf("non-stream replay body = %q, want %q", string(gotBody), wantJSON)
 		}
 	})
 }

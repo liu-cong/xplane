@@ -1,6 +1,7 @@
 package cpo
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -145,23 +146,18 @@ func (p *DirectSyncInferencePlane) PreRequest(ctx context.Context, input PreRequ
 	return out, nil
 }
 
-// InvokeSync forwards POST /v1/chat/completions or /v1/responses directly to
-// the configured upstream vLLM / llm-d-router URL.
-func (p *DirectSyncInferencePlane) InvokeSync(
+func (p *DirectSyncInferencePlane) buildSyncRequest(
 	ctx context.Context,
 	reqURI string,
 	body []byte,
 	inHeaders http.Header,
 	extraHeaders map[string]string,
 	sessionID, actorID string,
-) (UpstreamResponse, error) {
-	p.inFlight.Add(1)
-	defer p.inFlight.Add(-1)
-
+) (*http.Request, error) {
 	targetURL := p.upstreamURL + reqURI
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(body))
 	if err != nil {
-		return UpstreamResponse{}, err
+		return nil, err
 	}
 	for k, vals := range inHeaders {
 		if strings.EqualFold(k, "Host") ||
@@ -189,6 +185,26 @@ func (p *DirectSyncInferencePlane) InvokeSync(
 	if req.Header.Get("Content-Type") == "" {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	return req, nil
+}
+
+// InvokeSync forwards POST /v1/chat/completions or /v1/responses directly to
+// the configured upstream vLLM / llm-d-router URL.
+func (p *DirectSyncInferencePlane) InvokeSync(
+	ctx context.Context,
+	reqURI string,
+	body []byte,
+	inHeaders http.Header,
+	extraHeaders map[string]string,
+	sessionID, actorID string,
+) (UpstreamResponse, error) {
+	p.inFlight.Add(1)
+	defer p.inFlight.Add(-1)
+
+	req, err := p.buildSyncRequest(ctx, reqURI, body, inHeaders, extraHeaders, sessionID, actorID)
+	if err != nil {
+		return UpstreamResponse{}, err
+	}
 
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
@@ -208,6 +224,142 @@ func (p *DirectSyncInferencePlane) InvokeSync(
 		Headers:    resp.Header.Clone(),
 		Body:       respBody,
 	}, nil
+}
+
+// InvokeSyncStream forwards POST /v1/chat/completions or /v1/responses to the
+// upstream LLM server, teeing SSE responses verbatim into an in-memory buffer
+// (bounded by maxBodyBytes) while scanning each SSE frame incrementally for
+// the first tool_calls delta or Responses API function_call item. Non-SSE
+// responses fall back cleanly to bounded reads.
+func (p *DirectSyncInferencePlane) InvokeSyncStream(
+	ctx context.Context,
+	reqURI string,
+	body []byte,
+	inHeaders http.Header,
+	extraHeaders map[string]string,
+	sessionID, actorID string,
+	onFrame1 func(Frame1ToolCallInfo),
+) (UpstreamResponse, error) {
+	p.inFlight.Add(1)
+	defer p.inFlight.Add(-1)
+
+	req, err := p.buildSyncRequest(ctx, reqURI, body, inHeaders, extraHeaders, sessionID, actorID)
+	if err != nil {
+		return UpstreamResponse{}, err
+	}
+
+	resp, err := p.httpClient.Do(req)
+	if err != nil {
+		return UpstreamResponse{}, err
+	}
+	defer resp.Body.Close()
+
+	ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
+	if resp.StatusCode >= 400 || !strings.HasPrefix(ct, "text/event-stream") {
+		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, p.maxBodyBytes+1))
+		if readErr != nil {
+			return UpstreamResponse{StatusCode: resp.StatusCode, Headers: resp.Header.Clone()}, readErr
+		}
+		if int64(len(respBody)) > p.maxBodyBytes {
+			return UpstreamResponse{StatusCode: http.StatusBadGateway}, protocol.ErrBodyTooLarge
+		}
+		return UpstreamResponse{
+			StatusCode: resp.StatusCode,
+			Headers:    resp.Header.Clone(),
+			Body:       respBody,
+		}, nil
+	}
+
+	var buf bytes.Buffer
+	limited := io.LimitReader(resp.Body, p.maxBodyBytes+1)
+	tee := io.TeeReader(limited, &buf)
+	br := bufio.NewReaderSize(tee, 4096)
+
+	frame1Fired := false
+	var currentEvent string
+	for {
+		line, readErr := br.ReadString('\n')
+		if len(line) > 0 && !frame1Fired && onFrame1 != nil {
+			trimmed := strings.TrimRight(line, "\r\n")
+			switch {
+			case trimmed == "":
+				currentEvent = ""
+			case strings.HasPrefix(trimmed, "event:"):
+				currentEvent = strings.TrimSpace(strings.TrimPrefix(trimmed, "event:"))
+			case strings.HasPrefix(trimmed, "data:"):
+				data := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
+				if data != "" && data != "[DONE]" {
+					if info, ok := detectSSEFrame1ToolCall(currentEvent, []byte(data)); ok {
+						frame1Fired = true
+						onFrame1(info)
+					}
+				}
+			}
+		}
+		if int64(buf.Len()) > p.maxBodyBytes {
+			return UpstreamResponse{StatusCode: http.StatusBadGateway}, protocol.ErrBodyTooLarge
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			return UpstreamResponse{StatusCode: resp.StatusCode, Headers: resp.Header.Clone()}, readErr
+		}
+	}
+
+	return UpstreamResponse{
+		StatusCode: resp.StatusCode,
+		Headers:    resp.Header.Clone(),
+		Body:       buf.Bytes(),
+	}, nil
+}
+
+// detectSSEFrame1ToolCall inspects a single SSE JSON data payload for the first
+// tool call signal in either OpenAI Chat Completions (choices[].delta.tool_calls)
+// or OpenAI Responses API (response.output_item.added with item.type=function_call).
+func detectSSEFrame1ToolCall(eventType string, data []byte) (Frame1ToolCallInfo, bool) {
+	var frame struct {
+		Type string `json:"type"`
+		Item struct {
+			Type string `json:"type"`
+			Name string `json:"name"`
+		} `json:"item"`
+		Choices []struct {
+			Delta struct {
+				ToolCalls []struct {
+					Function struct {
+						Name string `json:"name"`
+					} `json:"function"`
+				} `json:"tool_calls"`
+			} `json:"delta"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(data, &frame); err != nil {
+		return Frame1ToolCallInfo{}, false
+	}
+
+	for _, ch := range frame.Choices {
+		if len(ch.Delta.ToolCalls) > 0 {
+			toolName := ""
+			for _, tc := range ch.Delta.ToolCalls {
+				if name := strings.TrimSpace(tc.Function.Name); name != "" {
+					toolName = name
+					break
+				}
+			}
+			return Frame1ToolCallInfo{ToolName: toolName, Stateful: true}, true
+		}
+	}
+
+	if (frame.Type == "response.output_item.added" || eventType == "response.output_item.added") &&
+		frame.Item.Type == "function_call" {
+		return Frame1ToolCallInfo{
+			ToolName: strings.TrimSpace(frame.Item.Name),
+			Stateful: true,
+		}, true
+	}
+
+	return Frame1ToolCallInfo{}, false
 }
 
 // ResponseComplete calls POST <router-plugin-url>/v1/predict/tool when configured.

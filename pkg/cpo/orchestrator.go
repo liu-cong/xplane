@@ -2120,6 +2120,9 @@ func inferFinishReason(res protocol.AsyncResult) string {
 	if len(res.RawBody) == 0 {
 		return ""
 	}
+	if isAlreadySSE(res.ContentType, res.RawBody) {
+		return inferFinishReasonFromSSE(res.RawBody)
+	}
 	var chat struct {
 		Choices []struct {
 			FinishReason string `json:"finish_reason"`
@@ -2144,6 +2147,65 @@ func inferFinishReason(res protocol.AsyncResult) string {
 		if len(chat.Output) > 0 {
 			return "stop"
 		}
+	}
+	return ""
+}
+
+func inferFinishReasonFromSSE(raw []byte) string {
+	lastReason := ""
+	sawToolCall := false
+	sawOutput := false
+	var currentEvent string
+	for _, rawLine := range bytes.Split(raw, []byte("\n")) {
+		line := strings.TrimRight(string(rawLine), "\r")
+		switch {
+		case line == "":
+			currentEvent = ""
+		case strings.HasPrefix(line, "event:"):
+			currentEvent = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+		case strings.HasPrefix(line, "data:"):
+			data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			if data == "" || data == "[DONE]" {
+				continue
+			}
+			if _, ok := detectSSEFrame1ToolCall(currentEvent, []byte(data)); ok {
+				sawToolCall = true
+			}
+			var chunk struct {
+				Type    string `json:"type"`
+				Choices []struct {
+					FinishReason string `json:"finish_reason"`
+				} `json:"choices"`
+				Response struct {
+					Output []struct {
+						Type string `json:"type"`
+					} `json:"output"`
+				} `json:"response"`
+			}
+			if json.Unmarshal([]byte(data), &chunk) != nil {
+				continue
+			}
+			if len(chunk.Choices) > 0 && chunk.Choices[0].FinishReason != "" {
+				lastReason = chunk.Choices[0].FinishReason
+			}
+			if chunk.Type == "response.completed" || currentEvent == "response.completed" {
+				for _, item := range chunk.Response.Output {
+					sawOutput = true
+					if item.Type == "function_call" {
+						sawToolCall = true
+					}
+				}
+			}
+		}
+	}
+	if lastReason != "" {
+		return lastReason
+	}
+	if sawToolCall {
+		return "tool_calls"
+	}
+	if sawOutput {
+		return "stop"
 	}
 	return ""
 }

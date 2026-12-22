@@ -462,6 +462,7 @@ type SuspendDecision struct {
 type PrewarmDecision struct {
 	ShouldPrewarm    bool
 	ActorID          string
+	Epoch            uint64
 	WaitSuspend      chan struct{}
 	Done             chan struct{}
 	SkippedStateless bool
@@ -948,16 +949,16 @@ func (e *Engine) OnFrame1ToolCall(sessionID string, stateful bool) PrewarmDecisi
 
 	if s.actorRole == protocol.ActorRoleInActorAgent {
 		if !s.replaySuspendActive {
-			return PrewarmDecision{SkippedRole: true}
+			return PrewarmDecision{Epoch: s.epoch, SkippedRole: true}
 		}
 	} else if s.actorRole != protocol.ActorRoleToolExecutor {
-		return PrewarmDecision{SkippedRole: true}
+		return PrewarmDecision{Epoch: s.epoch, SkippedRole: true}
 	}
 	if s.prewarmDone != nil {
-		return PrewarmDecision{}
+		return PrewarmDecision{Epoch: s.epoch}
 	}
 	if s.actorState == protocol.ActorStateRunning && s.suspendDone == nil {
-		return PrewarmDecision{}
+		return PrewarmDecision{Epoch: s.epoch}
 	}
 
 	done := make(chan struct{})
@@ -969,6 +970,7 @@ func (e *Engine) OnFrame1ToolCall(sessionID string, stateful bool) PrewarmDecisi
 	return PrewarmDecision{
 		ShouldPrewarm: true,
 		ActorID:       s.actorID,
+		Epoch:         s.epoch,
 		WaitSuspend:   waitSuspend,
 		Done:          done,
 	}

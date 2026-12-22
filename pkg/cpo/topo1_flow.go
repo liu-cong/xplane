@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/liu-cong/xplane/pkg/policy"
@@ -83,14 +84,10 @@ func (o *CrossPlaneOrchestrator) handleDirectSyncInfer(
 		}
 	}
 
-	// Prepare upstream payload: force non-streaming when buffering/caching for
-	// replay so ResponseComplete and replay storage work cleanly on JSON.
+	// Preserve client streaming mode in Topology 1 so DirectSyncInferencePlane
+	// can tee SSE frames for mid-decode Frame-1 actor wake and exact SSE replay,
+	// while keeping non-streaming (stream: false) payloads intact.
 	fwdBody := rawBody
-	if syncReq.Stream && replayOwned {
-		if forced, err := forceNonStreamingPayload(rawBody); err == nil {
-			fwdBody = forced
-		}
-	}
 
 	inputTok := syncReq.InputTokensTotal
 	if inputTok == 0 {
@@ -178,7 +175,38 @@ func (o *CrossPlaneOrchestrator) handleDirectSyncInfer(
 			defer stopCancel()
 			defer detachCancel()
 
-			upResp, upErr := o.inferPlane.InvokeSync(detachCtx, reqURI, fwdBody, reqHeaders, preHints.Headers, sessionID, resolvedActor)
+			var activeEpoch atomic.Uint64
+			activeEpoch.Store(beginRes.Epoch)
+
+			var onFrame1 func(Frame1ToolCallInfo)
+			if !beginRes.Untracked && dec.PrewarmMode == protocol.PrewarmModeFrame1 {
+				onFrame1 = func(info Frame1ToolCallInfo) {
+					f1Dec := o.engine.OnFrame1ToolCall(sessionID, info.Stateful)
+					if f1Dec.Epoch > 0 {
+						activeEpoch.Store(f1Dec.Epoch)
+					}
+					if f1Dec.SkippedStateless {
+						o.statelessPrewarmsSkipped.Add(1)
+						return
+					}
+					if !f1Dec.ShouldPrewarm {
+						return
+					}
+					o.bgWG.Add(1)
+					go func() {
+						defer o.bgWG.Done()
+						o.executePrewarmWithReason(o.ctx, sessionID, f1Dec.ActorID, info.ToolName, "topo1_sse_frame1_prewarm", syncReq.TurnIndex, callID, f1Dec.WaitSuspend, f1Dec.Done)
+					}()
+				}
+			}
+
+			var upResp UpstreamResponse
+			var upErr error
+			if streamPlane, ok := o.inferPlane.(StreamingInferencePlane); ok && (syncReq.Stream || dec.PrewarmMode == protocol.PrewarmModeFrame1) {
+				upResp, upErr = streamPlane.InvokeSyncStream(detachCtx, reqURI, fwdBody, reqHeaders, preHints.Headers, sessionID, resolvedActor, onFrame1)
+			} else {
+				upResp, upErr = o.inferPlane.InvokeSync(detachCtx, reqURI, fwdBody, reqHeaders, preHints.Headers, sessionID, resolvedActor)
+			}
 			close(upstreamDone)
 
 			ambiguousSuspend := false
@@ -216,10 +244,16 @@ func (o *CrossPlaneOrchestrator) handleDirectSyncInfer(
 				}
 			}
 
+			contentType := upResp.Headers.Get("Content-Type")
+			if contentType == "" && isAlreadySSE("", upResp.Body) {
+				contentType = "text/event-stream"
+				upResp.Headers.Set("Content-Type", contentType)
+			}
+
 			if isCacheableReplayStatus(upResp.StatusCode) {
 				_ = o.replayStore.Complete(replayKey, replay.StoredResponse{
 					StatusCode:  upResp.StatusCode,
-					ContentType: upResp.Headers.Get("Content-Type"),
+					ContentType: contentType,
 					Headers:     upResp.Headers,
 					Body:        upResp.Body,
 					CompletedAt: o.now(),
@@ -230,13 +264,13 @@ func (o *CrossPlaneOrchestrator) handleDirectSyncInfer(
 			inlineCh <- detachedOutcome{resp: upResp}
 
 			if !beginRes.Untracked {
-				finishReason := inferFinishReason(protocol.AsyncResult{RawBody: upResp.Body})
+				finishReason := inferFinishReason(protocol.AsyncResult{ContentType: contentType, RawBody: upResp.Body})
 				o.engine.EndLLMRequest(sessionID, finishReason, func(aID string, done chan struct{}) {
 					o.executeStopGraceSuspend(sessionID, aID, done, syncReq.TurnIndex)
 				})
 				// Trigger guarded O4 BEFORE waking the actor so a fast next turn
 				// cannot race with stale Plane B offload.
-				o.maybeTriggerResponsePlaneB(sessionID, beginRes.Epoch, syncReq.TurnIndex, upResp.Headers, postHints)
+				o.maybeTriggerResponsePlaneB(sessionID, activeEpoch.Load(), syncReq.TurnIndex, upResp.Headers, postHints)
 				o.triggerActorPrewarm(o.ctx, sessionID, true, "demand_wake_on_complete", syncReq.TurnIndex, callID)
 				if ambiguousSuspend {
 					o.bestEffortResume(o.ctx, sessionID, dec.ActorID, "ambiguous_suspend_timeout", syncReq.TurnIndex, callID)
@@ -314,7 +348,36 @@ func (o *CrossPlaneOrchestrator) handleDirectSyncInfer(
 	}()
 
 	upstreamStart := time.Now()
-	upResp, upErr := o.inferPlane.InvokeSync(r.Context(), r.URL.RequestURI(), fwdBody, r.Header, preHints.Headers, sessionID, resolvedActor)
+	var activeEpoch atomic.Uint64
+	activeEpoch.Store(beginRes.Epoch)
+	var upResp UpstreamResponse
+	var upErr error
+	if streamPlane, ok := o.inferPlane.(StreamingInferencePlane); ok && syncReq.Stream {
+		var onFrame1 func(Frame1ToolCallInfo)
+		if bgSuspended && dec.PrewarmMode == protocol.PrewarmModeFrame1 {
+			onFrame1 = func(info Frame1ToolCallInfo) {
+				f1Dec := o.engine.OnFrame1ToolCall(sessionID, info.Stateful)
+				if f1Dec.Epoch > 0 {
+					activeEpoch.Store(f1Dec.Epoch)
+				}
+				if f1Dec.SkippedStateless {
+					o.statelessPrewarmsSkipped.Add(1)
+					return
+				}
+				if !f1Dec.ShouldPrewarm {
+					return
+				}
+				o.bgWG.Add(1)
+				go func() {
+					defer o.bgWG.Done()
+					o.executePrewarmWithReason(o.ctx, sessionID, f1Dec.ActorID, info.ToolName, "topo1_sse_frame1_prewarm", syncReq.TurnIndex, callID, f1Dec.WaitSuspend, f1Dec.Done)
+				}()
+			}
+		}
+		upResp, upErr = streamPlane.InvokeSyncStream(r.Context(), r.URL.RequestURI(), fwdBody, r.Header, preHints.Headers, sessionID, resolvedActor, onFrame1)
+	} else {
+		upResp, upErr = o.inferPlane.InvokeSync(r.Context(), r.URL.RequestURI(), fwdBody, r.Header, preHints.Headers, sessionID, resolvedActor)
+	}
 	upstreamDur := time.Since(upstreamStart)
 	close(upstreamDone)
 
@@ -346,7 +409,7 @@ func (o *CrossPlaneOrchestrator) handleDirectSyncInfer(
 		}
 	}
 
-	finishReason = inferFinishReason(protocol.AsyncResult{RawBody: upResp.Body})
+	finishReason = inferFinishReason(protocol.AsyncResult{ContentType: upResp.Headers.Get("Content-Type"), RawBody: upResp.Body})
 	if replayOwned {
 		if isCacheableReplayStatus(upResp.StatusCode) {
 			_ = o.replayStore.Complete(replayKey, replay.StoredResponse{
@@ -365,7 +428,7 @@ func (o *CrossPlaneOrchestrator) handleDirectSyncInfer(
 	// Decrement inFlightLLM before evaluating epoch-guarded response Plane B.
 	endLLM(finishReason)
 	if !beginRes.Untracked {
-		o.maybeTriggerResponsePlaneB(sessionID, beginRes.Epoch, syncReq.TurnIndex, upResp.Headers, postHints)
+		o.maybeTriggerResponsePlaneB(sessionID, activeEpoch.Load(), syncReq.TurnIndex, upResp.Headers, postHints)
 	}
 
 	o.writeDirectSyncHTTPResponse(w, responseObject, syncReq.Stream, sessionID, callID, callID != "", preHints.Headers, upResp)

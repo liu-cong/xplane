@@ -144,6 +144,28 @@ type ResponseCompleteHints struct {
 	Headers              map[string]string `json:"headers"`
 }
 
+// Frame1ToolCallInfo carries metadata extracted from the first tool call frame
+// observed on a streaming SSE inference response.
+type Frame1ToolCallInfo struct {
+	ToolName string
+	Stateful bool
+}
+
+// StreamingInferencePlane is an optional extension of InferencePlane that tees
+// upstream SSE streams while firing an immediate Frame-1 callback on the first
+// detected tool call delta.
+type StreamingInferencePlane interface {
+	InvokeSyncStream(
+		ctx context.Context,
+		reqURI string,
+		body []byte,
+		inHeaders http.Header,
+		extraHeaders map[string]string,
+		sessionID, actorID string,
+		onFrame1 func(Frame1ToolCallInfo),
+	) (UpstreamResponse, error)
+}
+
 // InferencePlane abstracts LLM inference dispatch across Topology 2
 // (HTTPAsyncInferencePlane) and Topology 1 (DirectSyncInferencePlane).
 type InferencePlane interface {
