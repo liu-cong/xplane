@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -56,9 +57,10 @@ func TestGracefulShutdown_Readyz503AndCallbackDrain(t *testing.T) {
 	// using a pre-known local port? Even simpler: bind using the actual listener
 	// address by posting the callback directly to http://<dataAddr>/internal/...
 	// with self-url set to http://placeholder (which gets replaced by dataAddr below).
+	var stdout bytes.Buffer
 	doneCh := make(chan error, 1)
 	go func() {
-		doneCh <- run(ctx, cfg, io.Discard, func(d, a string) {
+		doneCh <- run(ctx, cfg, &stdout, func(d, a string) {
 			readyCh <- addrs{data: d, admin: a}
 		})
 	}()
@@ -156,6 +158,17 @@ func TestGracefulShutdown_Readyz503AndCallbackDrain(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("run() did not exit promptly after waiters drained")
 	}
+
+	// 8. Startup diagnostics report capabilities only (no infer_mode, URLs, or credentials).
+	out := stdout.String()
+	if !strings.Contains(out, "sync_inference=false") || !strings.Contains(out, "async_inference=true") {
+		t.Fatalf("startup diagnostics missing capability flags: %q", out)
+	}
+	for _, forbidden := range []string{"infer_mode", inferSrv.URL, toolSrv.URL, "http://"} {
+		if strings.Contains(out, forbidden) {
+			t.Fatalf("startup diagnostics leaked %q: %q", forbidden, out)
+		}
+	}
 }
 
 func TestTopo1FlagsAndBuildOrchestrator(t *testing.T) {
@@ -164,8 +177,7 @@ func TestTopo1FlagsAndBuildOrchestrator(t *testing.T) {
 	cfg, err := parseFlags([]string{
 		"--addr=127.0.0.1:0",
 		"--admin-addr=127.0.0.1:0",
-		"--infer-mode=direct-sync",
-		"--infer-url=http://127.0.0.1:8000",
+		"--sync-infer-url=http://127.0.0.1:8000",
 		"--router-plugin-url=http://127.0.0.1:8086",
 		"--actor-backend=kubectl-ate",
 		"--kv-backend=session-control",
@@ -190,14 +202,13 @@ func TestTopo1FlagsAndBuildOrchestrator(t *testing.T) {
 	if !rt.InActorReplay || rt.PrewarmMode != protocol.PrewarmModeOpenLoopTimer || rt.PrewarmLeadMs != 350 {
 		t.Fatalf("unexpected Topo1 runtime config: %+v", rt)
 	}
-	if rt.InferMode != "direct-sync" || rt.ActorBackend != "kubectl-ate" || rt.KVBackend != "session-control" {
-		t.Fatalf("unexpected Topo1 backend modes: %+v", rt)
+	if !rt.SyncInference || rt.AsyncInference || rt.ActorBackend != "kubectl-ate" || rt.KVBackend != "session-control" {
+		t.Fatalf("unexpected Topo1 backend config: %+v", rt)
 	}
 
 	// Explicit 0 thresholds on CLI must stick instead of reverting to defaults.
 	zeroCfg, err := parseFlags([]string{
-		"--infer-mode=direct-sync",
-		"--infer-url=http://127.0.0.1:8000",
+		"--sync-infer-url=http://127.0.0.1:8000",
 		"--actor-backend=kubectl-ate",
 		"--kv-backend=session-control",
 		"--suspend-threshold-ms=0",
@@ -217,10 +228,79 @@ func TestTopo1FlagsAndBuildOrchestrator(t *testing.T) {
 		t.Fatalf("CLI explicit zero reverted to defaults: %+v", zrt)
 	}
 
-	// Invalid backend mode must fail hard at boundary.
+	// Invalid backend or zero endpoint config must fail hard at boundary.
 	badCfg := cfg
-	badCfg.inferMode = "invalid-mode"
-	if _, err := buildOrchestrator(badCfg); err == nil {
-		t.Fatal("expected invalid --infer-mode to fail")
+	badCfg.actorBackend = "invalid-actor"
+	if _, err := buildOrchestrator(badCfg); !errors.Is(err, protocol.ErrInvalidConfig) {
+		t.Fatalf("expected invalid --actor-backend to fail with ErrInvalidConfig, got %v", err)
+	}
+	zeroEndpoints := cfg
+	zeroEndpoints.inferURL, zeroEndpoints.syncInferURL = "", ""
+	if _, err := buildOrchestrator(zeroEndpoints); !errors.Is(err, protocol.ErrInvalidConfig) {
+		t.Fatalf("expected zero inference endpoints to fail with ErrInvalidConfig, got %v", err)
+	}
+}
+
+func TestInferenceEndpointFlagsAndBuild(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name                          string
+		args                          []string
+		wantParseErr, wantBuildErr    bool
+		wantInfer, wantSync, wantSelf string
+		wantSyncCap, wantAsyncCap     bool
+	}{
+		{name: "default_async_only", wantInfer: defaultInferURL, wantSelf: "http://127.0.0.1:8080", wantAsyncCap: true},
+		{name: "direct_only", args: []string{"--sync-infer-url=http://127.0.0.1:8000"}, wantSync: "http://127.0.0.1:8000", wantSelf: "http://127.0.0.1:8080", wantSyncCap: true},
+		{name: "both_with_self_url", args: []string{"--infer-url=http://127.0.0.1:18081", "--sync-infer-url=http://127.0.0.1:8000", "--self-url=http://10.0.0.5:8080"}, wantInfer: "http://127.0.0.1:18081", wantSync: "http://127.0.0.1:8000", wantSelf: "http://10.0.0.5:8080", wantSyncCap: true, wantAsyncCap: true},
+		{name: "empty_infer_url", args: []string{"--infer-url="}, wantParseErr: true},
+		{name: "whitespace_infer_url", args: []string{"--infer-url=   "}, wantParseErr: true},
+		{name: "empty_sync_url", args: []string{"--sync-infer-url="}, wantParseErr: true},
+		{name: "whitespace_sync_with_infer", args: []string{"--infer-url=http://127.0.0.1:8081", "--sync-infer-url=  "}, wantParseErr: true},
+		{name: "empty_infer_with_sync", args: []string{"--infer-url=", "--sync-infer-url=http://127.0.0.1:8000"}, wantParseErr: true},
+		{name: "retired_infer_mode", args: []string{"--infer-mode=direct-sync", "--sync-infer-url=http://127.0.0.1:8000"}, wantParseErr: true},
+		{name: "malformed_infer_scheme", args: []string{"--infer-url=ftp://127.0.0.1:8081"}, wantBuildErr: true},
+		{name: "malformed_infer_creds", args: []string{"--infer-url=http://user:pass@127.0.0.1:8081"}, wantBuildErr: true},
+		{name: "malformed_sync_url", args: []string{"--sync-infer-url=not-a-url"}, wantBuildErr: true},
+		{name: "padded_infer_url", args: []string{"--infer-url= http://127.0.0.1:8081 "}, wantBuildErr: true},
+		{name: "padded_sync_url", args: []string{"--sync-infer-url=http://127.0.0.1:8000\u00a0"}, wantBuildErr: true},
+		{name: "query_infer_url", args: []string{"--infer-url=http://127.0.0.1:8081?k=pass@"}, wantBuildErr: true},
+		{name: "async_only_bad_router_plugin", args: []string{"--infer-url=http://127.0.0.1:8081", "--router-plugin-url=http://127.0.0.1:8086?k=pass@"}, wantBuildErr: true},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var stderr bytes.Buffer
+			cfg, err := parseFlags(tc.args, &stderr)
+			if tc.wantParseErr {
+				if err == nil || strings.TrimSpace(stderr.String()) == "" {
+					t.Fatalf("parseFlags(%v) = %v (stderr=%q), want error + stderr", tc.args, err, stderr.String())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseFlags(%v): %v", tc.args, err)
+			}
+			orch, err := buildOrchestrator(cfg)
+			if tc.wantBuildErr {
+				if !errors.Is(err, protocol.ErrInvalidConfig) || strings.Contains(err.Error(), "pass@") {
+					t.Fatalf("buildOrchestrator(%v) = %v, want sanitized ErrInvalidConfig", tc.args, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("buildOrchestrator(%v): %v", tc.args, err)
+			}
+			defer orch.Close()
+			if cfg.inferURL != tc.wantInfer || cfg.syncInferURL != tc.wantSync || cfg.selfURL != tc.wantSelf {
+				t.Fatalf("urls = (%q %q %q), want (%q %q %q)", cfg.inferURL, cfg.syncInferURL, cfg.selfURL, tc.wantInfer, tc.wantSync, tc.wantSelf)
+			}
+			if rt := orch.RuntimeConfig(); rt.SyncInference != tc.wantSyncCap || rt.AsyncInference != tc.wantAsyncCap {
+				t.Fatalf("capabilities = (sync=%v async=%v), want (%v %v)", rt.SyncInference, rt.AsyncInference, tc.wantSyncCap, tc.wantAsyncCap)
+			}
+		})
 	}
 }

@@ -11,32 +11,11 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/liu-cong/xplane/pkg/policy"
 	"github.com/liu-cong/xplane/pkg/protocol"
 )
-
-// InferMode selects how xplane invokes upstream LLM inference.
-type InferMode string
-
-const (
-	// InferModeAsyncGateway is Topology 2: submits to an async inference gateway
-	// via POST /v1/inference/background with 202 + completion callbacks.
-	InferModeAsyncGateway InferMode = "async-gateway"
-	// InferModeDirectSync is Topology 1: forwards /v1/chat/completions and
-	// /v1/responses directly to vLLM / llm-d-router.
-	InferModeDirectSync InferMode = "direct-sync"
-)
-
-// Valid reports whether m is a recognized InferMode.
-func (m InferMode) Valid() bool {
-	switch m {
-	case InferModeAsyncGateway, InferModeDirectSync:
-		return true
-	default:
-		return false
-	}
-}
 
 // ActorBackend selects the Plane A actor lifecycle driver.
 type ActorBackend string
@@ -97,7 +76,7 @@ type UpstreamResponse struct {
 }
 
 // PreRequestInput carries request metadata passed to optional router-plugin
-// PreRequest latency prediction hooks in Topology 1 direct-sync mode.
+// PreRequest latency prediction hooks on direct synchronous inference calls.
 type PreRequestInput struct {
 	SessionID       string
 	Model           string
@@ -140,17 +119,56 @@ type ResponseCompleteHints struct {
 	Headers              map[string]string `json:"headers"`
 }
 
-// InferencePlane abstracts LLM inference dispatch across Topology 2
-// (HTTPAsyncInferencePlane) and Topology 1 (DirectSyncInferencePlane).
-type InferencePlane interface {
-	IsDirectSync() bool
+// AsyncInferencePlane abstracts asynchronous inference gateway submission
+// (POST /v1/inference/background). Implementations may also implement
+// InferenceSessionControl and InferenceSignals.
+type AsyncInferencePlane interface {
 	SubmitAsync(ctx context.Context, body []byte, inHeaders http.Header, sessionID, actorID string) (UpstreamResponse, error)
-	PreRequest(ctx context.Context, input PreRequestInput) (PreRequestHints, error)
+}
+
+// SyncInferencePlane abstracts direct synchronous OpenAI inference forwarding
+// (/v1/chat/completions, /v1/responses). Implementations may also implement
+// InferencePredictor, InferenceSessionControl, and InferenceSignals.
+type SyncInferencePlane interface {
 	InvokeSync(ctx context.Context, reqURI string, body []byte, inHeaders http.Header, extraHeaders map[string]string, sessionID, actorID string) (UpstreamResponse, error)
+}
+
+// InferencePredictor is an optional interface implemented by SyncInferencePlane
+// adapters to provide advisory PreRequest and ResponseComplete hints.
+type InferencePredictor interface {
+	PreRequest(ctx context.Context, input PreRequestInput) (PreRequestHints, error)
 	ResponseComplete(ctx context.Context, input PreRequestInput, respBody []byte) (ResponseCompleteHints, error)
+}
+
+// InferenceSessionControl is an optional interface implemented by inference
+// planes that accept session state notifications and deletion events.
+type InferenceSessionControl interface {
 	NotifySessionState(ctx context.Context, sessionID string, body []byte, inHeaders http.Header, actorID string) (int, error)
 	DeleteSession(ctx context.Context, sessionID string, body []byte) error
+}
+
+// InferenceSignals is an optional interface implemented by inference planes
+// that expose autoscaler queue-depth and GPU replica signals.
+type InferenceSignals interface {
 	Signals(ctx context.Context) (protocol.AutoscalerSignals, error)
+}
+
+func validateBaseURL(raw, fieldName string) (string, error) {
+	if raw == "" || strings.ContainsFunc(raw, unicode.IsSpace) {
+		return "", fmt.Errorf("%w: %s must be a non-empty URL without whitespace", protocol.ErrInvalidConfig, fieldName)
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil ||
+		(parsed.Scheme != "http" && parsed.Scheme != "https") ||
+		parsed.Hostname() == "" ||
+		parsed.User != nil ||
+		parsed.ForceQuery ||
+		parsed.RawQuery != "" ||
+		parsed.Fragment != "" ||
+		strings.ContainsAny(raw, "?#") {
+		return "", fmt.Errorf("%w: %s must be a valid http or https base URL without credentials, query, or fragment", protocol.ErrInvalidConfig, fieldName)
+	}
+	return strings.TrimRight(raw, "/"), nil
 }
 
 // ActorPlane abstracts Plane A actor lifecycle control across Topology 2
@@ -395,8 +413,8 @@ func doBoundedPost(
 	}, nil
 }
 
-// HTTPAsyncInferencePlane is the default Topology 2 InferencePlane targeting
-// an async inference gateway (POST /v1/inference/background, /v1/sessions/{id}/state, /v1/signals).
+// HTTPAsyncInferencePlane is the default AsyncInferencePlane targeting an
+// async inference gateway (POST /v1/inference/background, /v1/sessions/{id}/state, /v1/signals).
 type HTTPAsyncInferencePlane struct {
 	baseURL      string
 	httpClient   *http.Client
@@ -405,7 +423,13 @@ type HTTPAsyncInferencePlane struct {
 	ctrl         controlHTTPHelper
 }
 
-// NewHTTPAsyncInferencePlane validates baseURL and constructs the Topology 2 InferencePlane.
+var (
+	_ AsyncInferencePlane     = (*HTTPAsyncInferencePlane)(nil)
+	_ InferenceSessionControl = (*HTTPAsyncInferencePlane)(nil)
+	_ InferenceSignals        = (*HTTPAsyncInferencePlane)(nil)
+)
+
+// NewHTTPAsyncInferencePlane validates baseURL and constructs an HTTPAsyncInferencePlane.
 func NewHTTPAsyncInferencePlane(
 	baseURL string,
 	httpClient *http.Client,
@@ -413,9 +437,9 @@ func NewHTTPAsyncInferencePlane(
 	breaker *policy.CircuitBreaker,
 	ctrl controlHTTPHelper,
 ) (*HTTPAsyncInferencePlane, error) {
-	trimmed := strings.TrimRight(strings.TrimSpace(baseURL), "/")
-	if err := protocol.ValidateHTTPURL(trimmed); err != nil {
-		return nil, fmt.Errorf("%w: infer_gateway_url: %v", protocol.ErrInvalidConfig, err)
+	trimmed, err := validateBaseURL(baseURL, "infer_gateway_url")
+	if err != nil {
+		return nil, err
 	}
 	if maxBodyBytes <= 0 {
 		maxBodyBytes = defaultMaxRequestBodyBytes
@@ -429,8 +453,6 @@ func NewHTTPAsyncInferencePlane(
 	}, nil
 }
 
-func (p *HTTPAsyncInferencePlane) IsDirectSync() bool { return false }
-
 func (p *HTTPAsyncInferencePlane) SubmitAsync(
 	ctx context.Context,
 	body []byte,
@@ -438,18 +460,6 @@ func (p *HTTPAsyncInferencePlane) SubmitAsync(
 	sessionID, actorID string,
 ) (UpstreamResponse, error) {
 	return doBoundedPost(ctx, p.httpClient, p.maxBodyBytes, p.baseURL+"/v1/inference/background", body, inHeaders, nil, sessionID, actorID)
-}
-
-func (p *HTTPAsyncInferencePlane) PreRequest(context.Context, PreRequestInput) (PreRequestHints, error) {
-	return PreRequestHints{}, nil
-}
-
-func (p *HTTPAsyncInferencePlane) InvokeSync(context.Context, string, []byte, http.Header, map[string]string, string, string) (UpstreamResponse, error) {
-	return UpstreamResponse{}, fmt.Errorf("%w: InvokeSync requires direct-sync infer mode", ErrUnsupportedOperation)
-}
-
-func (p *HTTPAsyncInferencePlane) ResponseComplete(context.Context, PreRequestInput, []byte) (ResponseCompleteHints, error) {
-	return ResponseCompleteHints{}, nil
 }
 
 func (p *HTTPAsyncInferencePlane) NotifySessionState(
@@ -569,9 +579,9 @@ type HTTPKVPlane struct {
 
 // NewHTTPKVPlane validates baseURL and constructs the Topology 2 KVPlane.
 func NewHTTPKVPlane(baseURL string, breaker *policy.CircuitBreaker, ctrl controlHTTPHelper) (*HTTPKVPlane, error) {
-	trimmed := strings.TrimRight(strings.TrimSpace(baseURL), "/")
-	if err := protocol.ValidateHTTPURL(trimmed); err != nil {
-		return nil, fmt.Errorf("%w: kv_api_url: %v", protocol.ErrInvalidConfig, err)
+	trimmed, err := validateBaseURL(baseURL, "kv_api_url")
+	if err != nil {
+		return nil, err
 	}
 	return &HTTPKVPlane{
 		baseURL: trimmed,

@@ -24,15 +24,17 @@ const defaultATETokenFile = "/var/run/ate/token"
 
 var validATEActorNameRE = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
 
-// DirectSyncInferenceConfig configures DirectSyncInferencePlane (Topology 1).
+// DirectSyncInferenceConfig configures DirectSyncInferencePlane.
 type DirectSyncInferenceConfig struct {
 	UpstreamURL     string
 	RouterPluginURL string
 	HTTPClient      *http.Client
 	ControlClient   *http.Client
 	MaxBodyBytes    int64
-	Breaker         *policy.CircuitBreaker
-	ControlHelper   controlHTTPHelper
+	// Breaker is reserved for future upstream control circuit breaking and is
+	// currently unused by DirectSyncInferencePlane.
+	Breaker       *policy.CircuitBreaker
+	ControlHelper controlHTTPHelper
 }
 
 // DirectSyncInferencePlane forwards POST /v1/chat/completions and /v1/responses
@@ -45,21 +47,27 @@ type DirectSyncInferencePlane struct {
 	httpClient      *http.Client
 	controlClient   *http.Client
 	maxBodyBytes    int64
-	breaker         *policy.CircuitBreaker
 	ctrl            controlHTTPHelper
 	inFlight        atomic.Int64
 }
 
+var (
+	_ SyncInferencePlane = (*DirectSyncInferencePlane)(nil)
+	_ InferencePredictor = (*DirectSyncInferencePlane)(nil)
+	_ InferenceSignals   = (*DirectSyncInferencePlane)(nil)
+)
+
 // NewDirectSyncInferencePlane validates cfg and creates a DirectSyncInferencePlane.
 func NewDirectSyncInferencePlane(cfg DirectSyncInferenceConfig) (*DirectSyncInferencePlane, error) {
-	upstream := strings.TrimRight(strings.TrimSpace(cfg.UpstreamURL), "/")
-	if err := protocol.ValidateHTTPURL(upstream); err != nil {
-		return nil, fmt.Errorf("%w: infer_url: %v", protocol.ErrInvalidConfig, err)
+	upstream, err := validateBaseURL(cfg.UpstreamURL, "sync_infer_url")
+	if err != nil {
+		return nil, err
 	}
-	pluginURL := strings.TrimRight(strings.TrimSpace(cfg.RouterPluginURL), "/")
-	if pluginURL != "" {
-		if err := protocol.ValidateHTTPURL(pluginURL); err != nil {
-			return nil, fmt.Errorf("%w: router_plugin_url: %v", protocol.ErrInvalidConfig, err)
+	var pluginURL string
+	if cfg.RouterPluginURL != "" {
+		pluginURL, err = validateBaseURL(cfg.RouterPluginURL, "router_plugin_url")
+		if err != nil {
+			return nil, err
 		}
 	}
 	httpClient := cfg.HTTPClient
@@ -80,15 +88,8 @@ func NewDirectSyncInferencePlane(cfg DirectSyncInferenceConfig) (*DirectSyncInfe
 		httpClient:      httpClient,
 		controlClient:   controlClient,
 		maxBodyBytes:    maxBody,
-		breaker:         cfg.Breaker,
 		ctrl:            cfg.ControlHelper,
 	}, nil
-}
-
-func (p *DirectSyncInferencePlane) IsDirectSync() bool { return true }
-
-func (p *DirectSyncInferencePlane) SubmitAsync(context.Context, []byte, http.Header, string, string) (UpstreamResponse, error) {
-	return UpstreamResponse{}, fmt.Errorf("%w: /v1/inference/background is disabled in direct-sync infer mode", ErrUnsupportedOperation)
 }
 
 // PreRequest calls POST <router-plugin-url>/v1/predict/llm when configured.
@@ -249,14 +250,6 @@ func (p *DirectSyncInferencePlane) ResponseComplete(ctx context.Context, _ PreRe
 		return ResponseCompleteHints{}, fmt.Errorf("router-plugin /v1/predict/tool decode: %w", err)
 	}
 	return out, nil
-}
-
-func (p *DirectSyncInferencePlane) NotifySessionState(context.Context, string, []byte, http.Header, string) (int, error) {
-	return http.StatusOK, nil
-}
-
-func (p *DirectSyncInferencePlane) DeleteSession(context.Context, string, []byte) error {
-	return nil
 }
 
 func (p *DirectSyncInferencePlane) Signals(context.Context) (protocol.AutoscalerSignals, error) {
@@ -769,9 +762,9 @@ func NewSessionControlKVPlane(
 	breaker *policy.CircuitBreaker,
 	ctrl controlHTTPHelper,
 ) (*SessionControlKVPlane, error) {
-	trimmed := strings.TrimRight(strings.TrimSpace(baseURL), "/")
-	if err := protocol.ValidateHTTPURL(trimmed); err != nil {
-		return nil, fmt.Errorf("%w: session_control_url: %v", protocol.ErrInvalidConfig, err)
+	trimmed, err := validateBaseURL(baseURL, "session_control_url")
+	if err != nil {
+		return nil, err
 	}
 	ns := strings.TrimSpace(atespace)
 	if ns == "" {

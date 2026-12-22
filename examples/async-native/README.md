@@ -10,7 +10,7 @@ Exercise `xplane`'s symmetric dual-plane asynchronous APIs directly using `curl`
 
 ## Usage
 
-Start `xplane` with your client callback host allowlisted (`--callback-allowlist=127.0.0.1:9999`), then run `client.sh`:
+Start `xplane` with an async gateway (`--infer-url`) and your client callback host allowlisted (`--callback-allowlist=127.0.0.1:9999`), then run `client.sh`:
 
 ```bash
 chmod +x examples/async-native/client.sh

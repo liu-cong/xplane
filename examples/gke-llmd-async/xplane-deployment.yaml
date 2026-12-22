@@ -86,6 +86,7 @@ spec:
       terminationGracePeriodSeconds: 40
       containers:
         - name: xplane
+          # Build from source for newer flags: make docker IMAGE=<registry>/xplane:dev
           image: ghcr.io/liu-cong/xplane:v0.1.0
           imagePullPolicy: IfNotPresent
           env:

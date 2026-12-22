@@ -20,17 +20,17 @@ spec:
       terminationGracePeriodSeconds: 40
       containers:
         - name: xplane
-          image: ghcr.io/liu-cong/xplane:v0.1.0
+          # Build locally with: make docker IMAGE=xplane:local
+          image: xplane:local
+          imagePullPolicy: IfNotPresent
           args:
             - --addr=:8080
             - --admin-addr=:9090
-            - --infer-mode=direct-sync
-            - --infer-url=http://llm-d-router.llm-d-agent-substrate.svc.cluster.local:8000
+            - --sync-infer-url=http://llm-d-router.llm-d-agent-substrate.svc.cluster.local:8000
             - --router-plugin-url=http://router-predictor-proxy.llm-d-agent-substrate.svc.cluster.local:8086
             - --actor-backend=ateapi-http
             - --ate-endpoint=http://ateapi.ate-system.svc.cluster.local:8080
             - --kv-backend=session-control
-            - --session-control-url=http://llm-d-router.llm-d-agent-substrate.svc.cluster.local:8000
             - --atespace=agent-hermes-interactive
             - --atespaces=agent-hermes-interactive
             - --wake-url-template=http://atenet-router.ate-system.svc.cluster.local/actors/%s/ready

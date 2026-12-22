@@ -23,13 +23,15 @@ import (
 	"github.com/liu-cong/xplane/pkg/replay"
 )
 
+const defaultInferURL = "http://127.0.0.1:8081"
+
 type cliConfig struct {
 	addr                  string
 	adminAddr             string
 	inferURL              string
+	syncInferURL          string
 	toolURL               string
 	selfURL               string
-	inferMode             string
 	actorBackend          string
 	kvBackend             string
 	routerPluginURL       string
@@ -81,14 +83,14 @@ func parseFlags(args []string, stderr io.Writer) (cliConfig, error) {
 	var cfg cliConfig
 	fs.StringVar(&cfg.addr, "addr", ":8080", "Data-plane HTTP listen address")
 	fs.StringVar(&cfg.adminAddr, "admin-addr", ":9090", "Admin-plane HTTP listen address (/healthz, /readyz, /v1alpha/*)")
-	fs.StringVar(&cfg.inferURL, "infer-url", "http://127.0.0.1:8081", "Upstream inference gateway (async-gateway) or vLLM/llm-d-router (direct-sync) base URL")
+	fs.StringVar(&cfg.inferURL, "infer-url", "", "Upstream async inference gateway base URL (defaults to http://127.0.0.1:8081 when neither --infer-url nor --sync-infer-url is set)")
+	fs.StringVar(&cfg.syncInferURL, "sync-infer-url", "", "Upstream direct OpenAI-compatible synchronous inference base URL (e.g. vLLM or llm-d-router)")
 	fs.StringVar(&cfg.toolURL, "tool-url", "http://127.0.0.1:8082", "Upstream async tool executor (tool-executor) or ateapi HTTP bridge base URL")
-	fs.StringVar(&cfg.selfURL, "self-url", "http://127.0.0.1:8080", "Externally reachable base URL for xplane callbacks (Topology 2 async-gateway mode)")
-	fs.StringVar(&cfg.inferMode, "infer-mode", string(cpo.InferModeAsyncGateway), "Inference dispatch mode: async-gateway (Topology 2) | direct-sync (Topology 1)")
+	fs.StringVar(&cfg.selfURL, "self-url", "http://127.0.0.1:8080", "Externally reachable base URL for xplane callbacks (async inference and tool callbacks)")
 	fs.StringVar(&cfg.actorBackend, "actor-backend", string(cpo.ActorBackendToolExecutor), "Plane A actor backend: tool-executor (Topology 2) | kubectl-ate | ateapi-http (Topology 1)")
 	fs.StringVar(&cfg.kvBackend, "kv-backend", string(cpo.KVBackendKVAPI), "Plane B KV backend: kv-api (Topology 2) | session-control (Topology 1 llm-d-router SessionControlAPI)")
-	fs.StringVar(&cfg.routerPluginURL, "router-plugin-url", "", "Optional router-predictor-proxy base URL for direct-sync PreRequest/ResponseComplete advisory hooks")
-	fs.StringVar(&cfg.sessionControlURL, "session-control-url", "", "llm-d-router SessionControlAPI base URL for --kv-backend=session-control (defaults to --infer-url)")
+	fs.StringVar(&cfg.routerPluginURL, "router-plugin-url", "", "Optional router-predictor-proxy base URL for direct synchronous inference PreRequest/ResponseComplete advisory hooks")
+	fs.StringVar(&cfg.sessionControlURL, "session-control-url", "", "llm-d-router SessionControlAPI base URL for --kv-backend=session-control (defaults to --sync-infer-url, then --infer-url)")
 	fs.StringVar(&cfg.atespace, "atespace", "default", "Default Agent Substrate atespace for kubectl-ate, ateapi-http, and session-control backends")
 	fs.StringVar(&cfg.ateEndpoint, "ate-endpoint", "", "Optional ATE API endpoint for kubectl-ate or ateapi-http (defaults to ATE_API_ENDPOINT)")
 	fs.StringVar(&cfg.ateTokenFile, "ate-token-file", "", "Optional ATE token file path (kubectl-ate defaults to ATE_TOKEN_FILE or /var/run/ate/token if mounted; ateapi-http defaults to ATE_TOKEN_FILE)")
@@ -112,7 +114,7 @@ func parseFlags(args []string, stderr io.Writer) (cliConfig, error) {
 	fs.DurationVar(&cfg.shutdownGrace, "shutdown-grace", 25*time.Second, "Maximum time to drain in-flight sync waiters while keeping callbacks open before shutdown")
 	fs.Float64Var(&cfg.suspendThresholdMs, "suspend-threshold-ms", protocol.DefaultSuspendThresholdMs, "Minimum X-LLM-Wait-Estimate-Ms to trigger O1 actor suspend")
 	fs.Float64Var(&cfg.kvOffloadThresholdMs, "kv-offload-threshold-ms", protocol.DefaultKVOffloadThresholdMs, "Minimum X-Tool-Wait-Estimate-Ms to trigger O4 KV offload")
-	fs.BoolVar(&cfg.inActorReplay, "in-actor-replay", false, "Enable Topology 1 mid-LLM suspend + X-Agent-Call-Id replay for in-actor-agent harnesses")
+	fs.BoolVar(&cfg.inActorReplay, "in-actor-replay", false, "Enable mid-LLM suspend + X-Agent-Call-Id replay for in-actor-agent harnesses on sync endpoints (--sync-infer-url or bridged --infer-url)")
 	fs.StringVar(&cfg.prewarmMode, "prewarm-mode", string(protocol.PrewarmModeFrame1), "Actor prewarm strategy: frame1 | open-loop-timer | demand-wake")
 	fs.Float64Var(&cfg.prewarmLeadMs, "prewarm-lead-ms", protocol.DefaultPrewarmLeadMs, "Lead time in ms before E[T_llm_ms] for open-loop-timer actor prewarm")
 	fs.IntVar(&cfg.replayMaxEntries, "replay-max-entries", replay.DefaultMaxEntries, "Maximum entries cached in the X-Agent-Call-Id replay store")
@@ -128,8 +130,13 @@ func parseFlags(args []string, stderr io.Writer) (cliConfig, error) {
 	if err := fs.Parse(args); err != nil {
 		return cliConfig{}, err
 	}
+	var emptyFlag string
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
+		case "infer-url", "sync-infer-url":
+			if strings.TrimSpace(f.Value.String()) == "" && emptyFlag == "" {
+				emptyFlag = f.Name
+			}
 		case "suspend-threshold-ms":
 			cfg.suspendThresholdSet = true
 		case "kv-offload-threshold-ms":
@@ -138,6 +145,16 @@ func parseFlags(args []string, stderr io.Writer) (cliConfig, error) {
 			cfg.prewarmLeadSet = true
 		}
 	})
+	if emptyFlag != "" {
+		err := fmt.Errorf("%w: --%s must not be empty", protocol.ErrInvalidConfig, emptyFlag)
+		if stderr != nil {
+			fmt.Fprintf(stderr, "xplane: %v\n", err)
+		}
+		return cliConfig{}, err
+	}
+	if cfg.inferURL == "" && cfg.syncInferURL == "" {
+		cfg.inferURL = defaultInferURL
+	}
 	return cfg, nil
 }
 
@@ -191,9 +208,9 @@ func buildOrchestrator(cfg cliConfig) (*cpo.CrossPlaneOrchestrator, error) {
 
 	return cpo.New(cpo.Config{
 		InferGatewayURL:   cfg.inferURL,
+		SyncInferURL:      cfg.syncInferURL,
 		ToolExecutorURL:   cfg.toolURL,
 		SelfBaseURL:       cfg.selfURL,
-		InferMode:         cpo.InferMode(strings.ToLower(strings.TrimSpace(cfg.inferMode))),
 		ActorBackend:      cpo.ActorBackend(strings.ToLower(strings.TrimSpace(cfg.actorBackend))),
 		KVBackend:         cpo.KVBackend(strings.ToLower(strings.TrimSpace(cfg.kvBackend))),
 		RouterPluginURL:   cfg.routerPluginURL,
@@ -314,21 +331,25 @@ func run(ctx context.Context, cfg cliConfig, stdout io.Writer, onReady func(data
 		}
 	}
 
+	rt := orch.RuntimeConfig()
+	fmt.Fprintf(stdout, "xplane data plane listening on %s (sync_inference=%v async_inference=%v actor_backend=%s kv_backend=%s in_actor_replay=%v prewarm=%s)\n",
+		dataLn.Addr(), rt.SyncInference, rt.AsyncInference, rt.ActorBackend, rt.KVBackend, rt.InActorReplay, rt.PrewarmMode)
+	if adminSrv != nil {
+		fmt.Fprintf(stdout, "xplane admin plane listening on %s\n", adminLn.Addr())
+	}
+
 	if onReady != nil {
 		onReady(dataLn.Addr().String(), adminBoundAddr)
 	}
 
 	errCh := make(chan error, 2)
 	go func() {
-		fmt.Fprintf(stdout, "xplane data plane listening on %s (infer_mode=%s actor_backend=%s kv_backend=%s in_actor_replay=%v prewarm=%s infer=%s)\n",
-			dataLn.Addr(), cfg.inferMode, cfg.actorBackend, cfg.kvBackend, cfg.inActorReplay, cfg.prewarmMode, cfg.inferURL)
 		if err := dataSrv.Serve(dataLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- fmt.Errorf("data server: %w", err)
 		}
 	}()
 	if adminSrv != nil {
 		go func() {
-			fmt.Fprintf(stdout, "xplane admin plane listening on %s\n", adminLn.Addr())
 			if err := adminSrv.Serve(adminLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				errCh <- fmt.Errorf("admin server: %w", err)
 			}

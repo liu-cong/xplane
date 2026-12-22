@@ -54,9 +54,9 @@ func (o *CrossPlaneOrchestrator) handleDirectSyncInfer(
 	replayOwned bool,
 	replaySettled *bool,
 ) {
-	// In Topology 1 direct-sync mode with InActorReplay enabled, default
-	// unbound sessions without an explicit role header to in-actor-agent so
-	// requests without X-Agent-Call-Id are never suspended mid-LLM wait.
+	// On direct synchronous calls with InActorReplay enabled, default unbound
+	// sessions without an explicit role header to in-actor-agent so requests
+	// without X-Agent-Call-Id are never suspended mid-LLM wait.
 	if role == "" && flags.InActorReplay {
 		role = protocol.ActorRoleInActorAgent
 	}
@@ -121,17 +121,21 @@ func (o *CrossPlaneOrchestrator) handleDirectSyncInfer(
 		RawBody:         rawBody,
 	}
 
-	preHints, preErr := o.inferPlane.PreRequest(r.Context(), preInput)
-	if preErr != nil {
-		o.controlErrorsFailOpen.Add(1)
-		o.emitEvent(DecisionEvent{
-			Type:      "predictor_error",
-			Plane:     "plane_a",
-			SessionID: sessionID,
-			ActorID:   resolvedActor,
-			CallID:    callID,
-			Summary:   fmt.Sprintf("Router plugin PreRequest failed (failing open): %v", preErr),
-		})
+	var preHints PreRequestHints
+	if o.inferPredictor != nil {
+		var preErr error
+		preHints, preErr = o.inferPredictor.PreRequest(r.Context(), preInput)
+		if preErr != nil {
+			o.controlErrorsFailOpen.Add(1)
+			o.emitEvent(DecisionEvent{
+				Type:      "predictor_error",
+				Plane:     "plane_a",
+				SessionID: sessionID,
+				ActorID:   resolvedActor,
+				CallID:    callID,
+				Summary:   fmt.Sprintf("Router plugin PreRequest failed (failing open): %v", preErr),
+			})
+		}
 	}
 
 	// Only trust latency estimates emitted by the configured router-plugin
@@ -178,7 +182,7 @@ func (o *CrossPlaneOrchestrator) handleDirectSyncInfer(
 			defer stopCancel()
 			defer detachCancel()
 
-			upResp, upErr := o.inferPlane.InvokeSync(detachCtx, reqURI, fwdBody, reqHeaders, preHints.Headers, sessionID, resolvedActor)
+			upResp, upErr := o.syncInferPlane.InvokeSync(detachCtx, reqURI, fwdBody, reqHeaders, preHints.Headers, sessionID, resolvedActor)
 			close(upstreamDone)
 
 			ambiguousSuspend := false
@@ -209,8 +213,8 @@ func (o *CrossPlaneOrchestrator) handleDirectSyncInfer(
 				upResp.Headers = make(http.Header)
 			}
 			var postHints ResponseCompleteHints
-			if upResp.StatusCode < 400 && len(upResp.Body) > 0 {
-				if h, err := o.inferPlane.ResponseComplete(detachCtx, preInput, upResp.Body); err == nil {
+			if o.inferPredictor != nil && upResp.StatusCode < 400 && len(upResp.Body) > 0 {
+				if h, err := o.inferPredictor.ResponseComplete(detachCtx, preInput, upResp.Body); err == nil {
 					postHints = h
 					mergeHeaderMap(upResp.Headers, h.Headers)
 				}
@@ -314,7 +318,7 @@ func (o *CrossPlaneOrchestrator) handleDirectSyncInfer(
 	}()
 
 	upstreamStart := time.Now()
-	upResp, upErr := o.inferPlane.InvokeSync(r.Context(), r.URL.RequestURI(), fwdBody, r.Header, preHints.Headers, sessionID, resolvedActor)
+	upResp, upErr := o.syncInferPlane.InvokeSync(r.Context(), r.URL.RequestURI(), fwdBody, r.Header, preHints.Headers, sessionID, resolvedActor)
 	upstreamDur := time.Since(upstreamStart)
 	close(upstreamDone)
 
@@ -339,8 +343,8 @@ func (o *CrossPlaneOrchestrator) handleDirectSyncInfer(
 		upResp.Headers = make(http.Header)
 	}
 	var postHints ResponseCompleteHints
-	if upResp.StatusCode < 400 && len(upResp.Body) > 0 {
-		if h, err := o.inferPlane.ResponseComplete(r.Context(), preInput, upResp.Body); err == nil {
+	if o.inferPredictor != nil && upResp.StatusCode < 400 && len(upResp.Body) > 0 {
+		if h, err := o.inferPredictor.ResponseComplete(r.Context(), preInput, upResp.Body); err == nil {
 			postHints = h
 			mergeHeaderMap(upResp.Headers, h.Headers)
 		}

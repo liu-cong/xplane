@@ -4,7 +4,7 @@ This example configures **xplane** in Topology 1 mode where the agent harness (s
 
 ## What Topology 1 Enables
 
-- **Direct synchronous inference (`--infer-mode=direct-sync`)**: Forwards `POST /v1/chat/completions` and `POST /v1/responses` directly to `llm-d-router` / `vLLM`, with optional `--router-plugin-url` `PreRequest` (`/v1/predict/llm`) and `ResponseComplete` (`/v1/predict/tool`) advisory hooks.
+- **Direct synchronous inference (`--sync-infer-url`)**: Forwards `POST /v1/chat/completions` and `POST /v1/responses` directly to `llm-d-router` or `vLLM`, with optional `--router-plugin-url` `PreRequest` (`/v1/predict/llm`) and `ResponseComplete` (`/v1/predict/tool`) advisory hooks.
 - **Mid-LLM actor suspend + idempotent replay (`--in-actor-replay=true`)**: When an `in-actor-agent` request carries `X-Agent-Call-Id` and `E[T_llm_ms] >= --suspend-threshold-ms`, `xplane` detaches the upstream LLM call, invokes `SuspendActor` (`--actor-backend=kubectl-ate` or `ateapi-http`), and returns HTTP `503` with `X-CPO-Suspended: true` and `Retry-After`. On actor wake, retrying with the same `X-Agent-Call-Id` returns the cached `200 OK` response (`X-CPO-Replay-Hit: true`) with zero duplicate inference. Requests without `X-Agent-Call-Id` are never suspended.
 - **Prewarm strategies (`--prewarm-mode`)**:
   - `open-loop-timer`: wakes the actor at `max(0, E[T_llm_ms] - --prewarm-lead-ms)` (default `400ms`), or earlier if upstream finishes first.
@@ -54,8 +54,9 @@ curl -s -X POST http://127.0.0.1:9090/v1alpha/config \
 
 ## Kubernetes Deployment
 
-Apply [xplane-topo1.yaml](xplane-topo1.yaml) in your Agent Substrate / `llm-d` namespace. The deployment uses `--actor-backend=ateapi-http` (which runs natively inside the distroless `xplane` image with zero `kubectl` binary dependency) and enforces `--atespaces=agent-hermes-interactive`. Use `--actor-backend=kubectl-ate` (with optional `--kubectl-path`) for local development or custom images that bundle `kubectl` and the `kubectl-ate` plugin.
+Build and load an image from this repository, update `image:` in [xplane-topo1.yaml](xplane-topo1.yaml) if pushing to a registry, and apply it in your Agent Substrate / `llm-d` namespace. The deployment uses `--actor-backend=ateapi-http` (which runs natively inside the distroless `xplane` image with zero `kubectl` binary dependency) and enforces `--atespaces=agent-hermes-interactive`. Use `--actor-backend=kubectl-ate` (with optional `--kubectl-path`) for local development or custom images that bundle `kubectl` and the `kubectl-ate` plugin.
 
 ```bash
+make docker IMAGE=xplane:local
 kubectl apply -f examples/in-actor-replay/xplane-topo1.yaml
 ```

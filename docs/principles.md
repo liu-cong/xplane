@@ -6,16 +6,16 @@ This document defines the boundaries and invariants of **xplane**. Every protoco
 
 `xplane` sits between agent clients (synchronous OpenAI or async-native background clients) and two specialized execution planes:
 
-1. **Inference Plane**: Supports two upstream contracts selected by `--infer-mode` (see [README.md](../README.md#inference-apis) for the compatibility matrix):
-   - **Synchronous backends** (`direct-sync`, such as `vLLM` or `llm-d-router`): Serve synchronous clients only via direct API forwarding, buffering full responses up to `--max-body-bytes`.
-   - **Asynchronous backends** (`async-gateway`, fronting `llm-d-async` workers and `llm-d-router`): Serve native background clients (`POST /v1/inference/background`) and bridge async results to synchronous clients.
+1. **Inference Plane**: Composes one or both upstream endpoint contracts (see [README.md](../README.md#inference-apis) for the routing matrix):
+   - **Direct synchronous endpoint (`--sync-infer-url`)**: Fronts OpenAI-compatible servers such as `vLLM` or `llm-d-router` for synchronous clients, buffering full responses up to `--max-body-bytes`. With only `--sync-infer-url` configured, `POST /v1/inference/background` returns `501 Not Implemented`.
+   - **Asynchronous gateway (`--infer-url`)**: Fronts `llm-d-async` workers and `llm-d-router` for native background clients (`POST /v1/inference/background`) and bridges async results to synchronous clients when `--sync-infer-url` is unset.
 2. **Tool Execution Plane**: Sandbox and tool execution controllers such as async `tool_executor` and Agent Substrate (`go.ate.dev/substrate`).
 
 `xplane` uses backend signals (Principle 1) to track bounded session state and issue advisory actor and KV hints, reducing idle compute and GPU HBM waste.
 
 ## Explicit Non-Goals
 
-- **Not a token-by-token streaming proxy**: For synchronous clients, both adapters buffer the full response before writing it, even for `stream: true`. SSE changes the framing, not when the first token arrives.
+- **Not a token-by-token streaming proxy**: For synchronous clients, both inference endpoints buffer the full response before writing it, even for `stream: true`. SSE changes the framing, not when the first token arrives.
 - **Not a distributed consensus store**: Waiters, callback routes, and session state live in process memory (`replicas: 1` by default). Horizontal scaling requires either a shared route store or per-pod `--self-url` with session-affine routing.
 - **Not an authz source of truth**: `xplane` enforces zero-trust boundary parsing, callback token authentication, anti-SSRF rules, and atespace allowlists, while forwarding caller `Authorization` headers to upstream planes.
 
@@ -44,7 +44,7 @@ flowchart TD
 
 ### 1. Use Signals from Each Backend
 
-`xplane` reads wait and queue signals from each backend instead of requiring a separate telemetry broker. Async backends (`async-gateway` and `tool-executor`) return HTTP `202 Accepted` with wait and depth headers (`X-LLM-Wait-Estimate-Ms`, `X-LLM-Queue-Depth`, `X-Tool-Wait-Estimate-Ms`, `X-Tool-Queue-Depth`). When `--self-url` is set, `xplane` intercepts `async-gateway` completion callbacks and optional inference Frame-1 events. From `tool-executor`, `xplane` intercepts only tool completion callbacks. On `direct-sync`, `202` responses and callbacks do not apply. Instead, `xplane` reads optional `--router-plugin-url` predictions or upstream response headers.
+`xplane` reads wait and queue signals from each backend instead of requiring a separate telemetry broker. Async backends (`--infer-url` gateways and `tool-executor`) return HTTP `202 Accepted` with wait and depth headers (`X-LLM-Wait-Estimate-Ms`, `X-LLM-Queue-Depth`, `X-Tool-Wait-Estimate-Ms`, `X-Tool-Queue-Depth`). When `--self-url` is set, `xplane` intercepts async gateway completion callbacks and optional inference Frame-1 events. From `tool-executor`, `xplane` intercepts only tool completion callbacks. On direct synchronous inference (`--sync-infer-url`), `202` responses and callbacks do not apply. Instead, `xplane` reads optional `--router-plugin-url` predictions or upstream response headers.
 
 ### 2. Advisory and Fail-Open Always
 
@@ -60,7 +60,7 @@ Each component owns one authoritative state domain:
 
 ### 4. Separate Forwarding, Submission, and Result Delivery
 
-`xplane` separates work submission from result delivery. On `direct-sync`, `xplane` forwards synchronous requests straight to the backend. On `async-gateway`, both background and synchronous callers share one background submission path (`POST /v1/inference/background`). For background clients, `xplane` returns `202 Accepted`, and completions go to the client callback. For synchronous clients, `xplane` waits on the client's behalf and writes the buffered response, using SSE framing for `stream: true`. On bridged async failures, `xplane` maps `DEADLINE_EXCEEDED` to `504` and transport errors to `502`. With `--in-actor-replay=true`, either adapter replays settled synchronous responses by `X-Agent-Call-Id`.
+`xplane` separates work submission from result delivery without probing or cross-endpoint retries. When `--sync-infer-url` is set, `xplane` forwards synchronous requests directly to that endpoint, even when `--infer-url` is also set. When only `--infer-url` is set, background and synchronous callers share one background submission path (`POST /v1/inference/background`). For background clients, `xplane` returns `202 Accepted` and delivers completions by callback. For synchronous bridge callers, `xplane` waits and writes the buffered response, using SSE framing for `stream: true`. On bridged failures, `xplane` maps `DEADLINE_EXCEEDED` to `504` and transport errors to `502`. With `--in-actor-replay=true`, either sync path replays settled responses by `X-Agent-Call-Id`.
 
 ### 5. Hysteresis, Refcounting, and Anti-Flapping
 

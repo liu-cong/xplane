@@ -49,8 +49,19 @@ const (
 )
 
 // Config configures a CrossPlaneOrchestrator instance.
+// At least one inference endpoint or injected plane (InferGatewayURL,
+// SyncInferURL, AsyncInferPlane, or SyncInferPlane) is required.
 type Config struct {
-	InferGatewayURL   string
+	// InferGatewayURL is the async inference gateway base URL for
+	// /v1/inference/background, sync-to-async bridging, session notifications,
+	// signals, and the default kv-api KV base URL. Ignored for inference when
+	// AsyncInferPlane is non-nil.
+	InferGatewayURL string
+	// SyncInferURL is the direct OpenAI-compatible inference base URL for
+	// /v1/chat/completions and /v1/responses (preferred over async bridging
+	// when both are configured), and the default session-control KV base URL.
+	// Ignored for inference when SyncInferPlane is non-nil.
+	SyncInferURL      string
 	ToolExecutorURL   string
 	SelfBaseURL       string
 	CallbackSecret    string
@@ -71,16 +82,24 @@ type Config struct {
 	BreakerThreshold  int
 	BreakerCooldown   time.Duration
 	TimeScale         float64
-	HTTPClient        *http.Client
-	ControlClient     *http.Client
-	CallbackClient    *http.Client
-	Now               func() time.Time
+	// HTTPClient overrides the default upstream data client for async gateway,
+	// direct sync, and tool-executor calls. When nil, defaults share one
+	// transport with a 30s gateway timeout and max(30s, SyncTimeout+10s) for
+	// direct sync.
+	HTTPClient     *http.Client
+	ControlClient  *http.Client
+	CallbackClient *http.Client
+	Now            func() time.Time
 
-	// Pluggable Topology 1 / Topology 2 backend selectors and optional drivers.
-	InferMode         InferMode
-	ActorBackend      ActorBackend
-	KVBackend         KVBackend
-	RouterPluginURL   string
+	// Pluggable plane backend selectors and optional drivers.
+	ActorBackend ActorBackend
+	KVBackend    KVBackend
+	// RouterPluginURL is the optional router-predictor-proxy base URL used by
+	// DirectSyncInferencePlane when SyncInferURL is configured and
+	// SyncInferPlane is nil.
+	RouterPluginURL string
+	// SessionControlURL overrides the session-control KV backend base URL
+	// (defaults to SyncInferURL, then InferGatewayURL) when KVPlane is nil.
 	SessionControlURL string
 	Atespace          string
 	ATEEndpoint       string
@@ -95,9 +114,22 @@ type Config struct {
 	MaxSSESubscribers int
 
 	ReplayStore *replay.Store
-	InferPlane  InferencePlane
-	ActorPlane  ActorPlane
-	KVPlane     KVPlane
+	// AsyncInferPlane injects a custom async inference backend, taking
+	// precedence over InferGatewayURL for inference (InferGatewayURL is still
+	// used as a KV default if KVPlane is nil). When an async plane is active,
+	// session notifications and signals resolve from it (never falling back to
+	// SyncInferPlane).
+	AsyncInferPlane AsyncInferencePlane
+	// SyncInferPlane injects a custom direct sync inference backend, taking
+	// precedence over SyncInferURL and RouterPluginURL for inference
+	// (SyncInferURL is still used as a KV default if KVPlane is nil).
+	SyncInferPlane SyncInferencePlane
+	// ActorPlane injects a custom Plane A driver, taking precedence over
+	// ActorBackend and actor URL/ATE settings.
+	ActorPlane ActorPlane
+	// KVPlane injects a custom Plane B driver, taking precedence over
+	// KVBackend and KV URL settings.
+	KVPlane KVPlane
 }
 
 // Metrics reports operational counters, optimization triggers, circuit breaker
@@ -269,35 +301,38 @@ func (p *peakTracker) current(now time.Time) (last, peak int) {
 }
 
 // CrossPlaneOrchestrator is the core xplane service exposing separated data
-// and admin HTTP handlers across both Topology 2 (async gateway + tool_executor)
-// and Topology 1 (direct-sync + in-actor replay + kubectl-ate / session-control).
+// and admin HTTP handlers across composable async-gateway and direct-sync
+// inference endpoints with pluggable actor and KV planes.
 type CrossPlaneOrchestrator struct {
-	inferMode         InferMode
-	actorBackend      ActorBackend
-	kvBackend         KVBackend
-	defaultAtespace   string
-	inferPlane        InferencePlane
-	actorPlane        ActorPlane
-	kvPlane           KVPlane
-	replayStore       *replay.Store
-	callbackSecret    string
-	callbackPolicy    *protocol.CallbackPolicy
-	actorDomain       string
-	maxBodyBytes      int64
-	allowlist         *protocol.AtespaceAllowlist
-	engine            *policy.Engine
-	inferBreaker      *policy.CircuitBreaker
-	toolBreaker       *policy.CircuitBreaker
-	callbackTTL       time.Duration
-	reconcileInterval time.Duration
-	controlTimeout    time.Duration
-	syncTimeout       time.Duration
-	timeScale         float64
-	httpClient        *http.Client
-	controlClient     *http.Client
-	callbackClient    *http.Client
-	now               func() time.Time
-	startedAt         time.Time
+	actorBackend        ActorBackend
+	kvBackend           KVBackend
+	defaultAtespace     string
+	asyncInferPlane     AsyncInferencePlane
+	syncInferPlane      SyncInferencePlane
+	inferPredictor      InferencePredictor
+	inferSessionControl InferenceSessionControl
+	inferSignals        InferenceSignals
+	actorPlane          ActorPlane
+	kvPlane             KVPlane
+	replayStore         *replay.Store
+	callbackSecret      string
+	callbackPolicy      *protocol.CallbackPolicy
+	actorDomain         string
+	maxBodyBytes        int64
+	allowlist           *protocol.AtespaceAllowlist
+	engine              *policy.Engine
+	inferBreaker        *policy.CircuitBreaker
+	toolBreaker         *policy.CircuitBreaker
+	callbackTTL         time.Duration
+	reconcileInterval   time.Duration
+	controlTimeout      time.Duration
+	syncTimeout         time.Duration
+	timeScale           float64
+	httpClient          *http.Client
+	controlClient       *http.Client
+	callbackClient      *http.Client
+	now                 func() time.Time
+	startedAt           time.Time
 
 	ctx      context.Context
 	cancel   context.CancelFunc
@@ -369,13 +404,6 @@ type CrossPlaneOrchestrator struct {
 func New(cfg Config) (*CrossPlaneOrchestrator, error) {
 	if err := cfg.Flags.Validate(); err != nil {
 		return nil, err
-	}
-	inferMode := cfg.InferMode
-	if inferMode == "" {
-		inferMode = InferModeAsyncGateway
-	}
-	if !inferMode.Valid() {
-		return nil, fmt.Errorf("%w: invalid infer_mode %q", protocol.ErrInvalidConfig, cfg.InferMode)
 	}
 	actorBackend := cfg.ActorBackend
 	if actorBackend == "" {
@@ -484,18 +512,20 @@ func New(cfg Config) (*CrossPlaneOrchestrator, error) {
 	}
 
 	httpClient := cfg.HTTPClient
+	syncHTTPClient := cfg.HTTPClient
 	if httpClient == nil {
-		httpTimeout := defaultHTTPTimeout
-		if inferMode == InferModeDirectSync && cfg.SyncTimeout+10*time.Second > httpTimeout {
-			httpTimeout = cfg.SyncTimeout + 10*time.Second
+		transport := &http.Transport{
+			MaxIdleConns:        128,
+			MaxIdleConnsPerHost: 128,
+			IdleConnTimeout:     90 * time.Second,
 		}
 		httpClient = &http.Client{
-			Timeout: httpTimeout,
-			Transport: &http.Transport{
-				MaxIdleConns:        128,
-				MaxIdleConnsPerHost: 128,
-				IdleConnTimeout:     90 * time.Second,
-			},
+			Timeout:   defaultHTTPTimeout,
+			Transport: transport,
+		}
+		syncHTTPClient = &http.Client{
+			Timeout:   max(defaultHTTPTimeout, cfg.SyncTimeout+10*time.Second),
+			Transport: transport,
 		}
 	}
 	controlClient := cfg.ControlClient
@@ -535,7 +565,6 @@ func New(cfg Config) (*CrossPlaneOrchestrator, error) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	o := &CrossPlaneOrchestrator{
-		inferMode:         inferMode,
 		actorBackend:      actorBackend,
 		kvBackend:         kvBackend,
 		defaultAtespace:   strings.TrimSpace(cfg.Atespace),
@@ -586,7 +615,7 @@ func New(cfg Config) (*CrossPlaneOrchestrator, error) {
 		},
 	}
 
-	if err := o.initPlanes(cfg, ctrlHelper); err != nil {
+	if err := o.initPlanes(cfg, syncHTTPClient, ctrlHelper); err != nil {
 		cancel()
 		eng.Close()
 		return nil, err
@@ -601,32 +630,64 @@ func New(cfg Config) (*CrossPlaneOrchestrator, error) {
 	return o, nil
 }
 
-func (o *CrossPlaneOrchestrator) initPlanes(cfg Config, ctrl controlHTTPHelper) error {
-	if cfg.InferPlane != nil {
-		o.inferPlane = cfg.InferPlane
-	} else {
-		switch o.inferMode {
-		case InferModeAsyncGateway:
-			p, err := NewHTTPAsyncInferencePlane(cfg.InferGatewayURL, o.httpClient, o.maxBodyBytes, o.inferBreaker, ctrl)
-			if err != nil {
-				return err
-			}
-			o.inferPlane = p
-		case InferModeDirectSync:
-			p, err := NewDirectSyncInferencePlane(DirectSyncInferenceConfig{
-				UpstreamURL:     cfg.InferGatewayURL,
-				RouterPluginURL: cfg.RouterPluginURL,
-				HTTPClient:      o.httpClient,
-				ControlClient:   o.controlClient,
-				MaxBodyBytes:    o.maxBodyBytes,
-				Breaker:         o.inferBreaker,
-				ControlHelper:   ctrl,
-			})
-			if err != nil {
-				return err
-			}
-			o.inferPlane = p
+func (o *CrossPlaneOrchestrator) initPlanes(cfg Config, syncHTTPClient *http.Client, ctrl controlHTTPHelper) error {
+	if cfg.AsyncInferPlane != nil {
+		o.asyncInferPlane = cfg.AsyncInferPlane
+	} else if cfg.InferGatewayURL != "" {
+		p, err := NewHTTPAsyncInferencePlane(cfg.InferGatewayURL, o.httpClient, o.maxBodyBytes, o.inferBreaker, ctrl)
+		if err != nil {
+			return err
 		}
+		o.asyncInferPlane = p
+	}
+
+	if cfg.SyncInferPlane != nil {
+		o.syncInferPlane = cfg.SyncInferPlane
+		if cfg.RouterPluginURL != "" {
+			if _, err := validateBaseURL(cfg.RouterPluginURL, "router_plugin_url"); err != nil {
+				return err
+			}
+		}
+	} else if cfg.SyncInferURL != "" {
+		p, err := NewDirectSyncInferencePlane(DirectSyncInferenceConfig{
+			UpstreamURL:     cfg.SyncInferURL,
+			RouterPluginURL: cfg.RouterPluginURL,
+			HTTPClient:      syncHTTPClient,
+			ControlClient:   o.controlClient,
+			MaxBodyBytes:    o.maxBodyBytes,
+			ControlHelper:   ctrl,
+		})
+		if err != nil {
+			return err
+		}
+		o.syncInferPlane = p
+	} else if cfg.RouterPluginURL != "" {
+		if _, err := validateBaseURL(cfg.RouterPluginURL, "router_plugin_url"); err != nil {
+			return err
+		}
+	}
+
+	if o.asyncInferPlane == nil && o.syncInferPlane == nil {
+		return fmt.Errorf("%w: at least one inference endpoint or adapter is required", protocol.ErrInvalidConfig)
+	}
+
+	if o.asyncInferPlane != nil {
+		if c, ok := o.asyncInferPlane.(InferenceSessionControl); ok {
+			o.inferSessionControl = c
+		}
+		if s, ok := o.asyncInferPlane.(InferenceSignals); ok {
+			o.inferSignals = s
+		}
+	} else {
+		if c, ok := o.syncInferPlane.(InferenceSessionControl); ok {
+			o.inferSessionControl = c
+		}
+		if s, ok := o.syncInferPlane.(InferenceSignals); ok {
+			o.inferSignals = s
+		}
+	}
+	if p, ok := o.syncInferPlane.(InferencePredictor); ok {
+		o.inferPredictor = p
 	}
 
 	if cfg.ActorPlane != nil {
@@ -682,15 +743,22 @@ func (o *CrossPlaneOrchestrator) initPlanes(cfg Config, ctrl controlHTTPHelper) 
 	} else {
 		switch o.kvBackend {
 		case KVBackendKVAPI:
-			p, err := NewHTTPKVPlane(cfg.InferGatewayURL, o.inferBreaker, ctrl)
+			kvBase := cfg.InferGatewayURL
+			if kvBase == "" {
+				kvBase = cfg.SyncInferURL
+			}
+			p, err := NewHTTPKVPlane(kvBase, o.inferBreaker, ctrl)
 			if err != nil {
 				return err
 			}
 			o.kvPlane = p
 		case KVBackendSessionControl:
-			scURL := strings.TrimSpace(cfg.SessionControlURL)
+			scURL := cfg.SessionControlURL
 			if scURL == "" {
-				scURL = strings.TrimSpace(cfg.InferGatewayURL)
+				scURL = cfg.SyncInferURL
+			}
+			if scURL == "" {
+				scURL = cfg.InferGatewayURL
 			}
 			p, err := NewSessionControlKVPlane(scURL, cfg.Atespace, o.controlClient, o.inferBreaker, ctrl)
 			if err != nil {
@@ -1201,6 +1269,10 @@ func (o *CrossPlaneOrchestrator) handleInferProxy(w http.ResponseWriter, r *http
 		writeJSONError(w, http.StatusServiceUnavailable, protocol.ErrDraining.Error())
 		return
 	}
+	if o.asyncInferPlane == nil {
+		writeJSONError(w, http.StatusNotImplemented, fmt.Sprintf("%s: /v1/inference/background requires an async inference backend", ErrUnsupportedOperation))
+		return
+	}
 	hopStart := time.Now()
 	rawBody, statusErr, err := o.readBoundedBody(w, r)
 	if err != nil {
@@ -1311,7 +1383,7 @@ func (o *CrossPlaneOrchestrator) handleInferProxy(w http.ResponseWriter, r *http
 	}
 
 	upstreamStart := time.Now()
-	upResp, err := o.inferPlane.SubmitAsync(r.Context(), fwdBody, r.Header, req.SessionID, resolvedActor)
+	upResp, err := o.asyncInferPlane.SubmitAsync(r.Context(), fwdBody, r.Header, req.SessionID, resolvedActor)
 	upstreamDur := time.Since(upstreamStart)
 	if err != nil {
 		o.cleanupInferRoutes(inferRouteID, frame1RouteID)
@@ -1456,7 +1528,7 @@ func (o *CrossPlaneOrchestrator) handleSyncInfer(w http.ResponseWriter, r *http.
 		}()
 	}
 
-	if o.inferPlane.IsDirectSync() {
+	if o.syncInferPlane != nil {
 		o.handleDirectSyncInfer(w, r, hopStart, responseObject, syncReq, rawBody, sessionID, actorID, role, callID, replayKey, flags, replayOwned, &replaySettled)
 		return
 	}
@@ -1553,7 +1625,7 @@ func (o *CrossPlaneOrchestrator) handleSyncInfer(w http.ResponseWriter, r *http.
 	}
 
 	upstreamStart := time.Now()
-	upResp, err := o.inferPlane.SubmitAsync(r.Context(), fwdBody, r.Header, asyncReq.SessionID, asyncReq.ActorID)
+	upResp, err := o.asyncInferPlane.SubmitAsync(r.Context(), fwdBody, r.Header, asyncReq.SessionID, asyncReq.ActorID)
 	upstreamDur := time.Since(upstreamStart)
 	if err != nil {
 		writeJSONError(w, http.StatusBadGateway, err.Error())
@@ -2729,16 +2801,19 @@ func (o *CrossPlaneOrchestrator) handleSessionStateProxy(w http.ResponseWriter, 
 	upstreamStart := time.Now()
 	var (
 		wg          sync.WaitGroup
-		inferStatus int
+		inferStatus = http.StatusOK
 		toolStatus  int
 		inferErr    error
 		toolErr     error
 	)
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		inferStatus, inferErr = o.inferPlane.NotifySessionState(r.Context(), sessionID, fwdBody, r.Header, req.ActorID)
-	}()
+	if o.inferSessionControl != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			inferStatus, inferErr = o.inferSessionControl.NotifySessionState(r.Context(), sessionID, fwdBody, r.Header, req.ActorID)
+		}()
+	}
+	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		toolStatus, toolErr = o.actorPlane.NotifySessionState(r.Context(), sessionID, fwdBody, r.Header, req.ActorID)
@@ -2861,7 +2936,9 @@ func (o *CrossPlaneOrchestrator) handleAdminSession(w http.ResponseWriter, r *ht
 			ActorRole: act.ActorRole,
 			Source:    "xplane-admin-delete",
 		})
-		_ = o.inferPlane.DeleteSession(r.Context(), sessionID, delBody)
+		if o.inferSessionControl != nil {
+			_ = o.inferSessionControl.DeleteSession(r.Context(), sessionID, delBody)
+		}
 		_ = o.actorPlane.DeleteSession(r.Context(), sessionID, delBody)
 		o.cancelSessionKVTimer(sessionID)
 
@@ -2885,11 +2962,16 @@ func (o *CrossPlaneOrchestrator) handleMergedSignals(w http.ResponseWriter, r *h
 		toolErr  error
 		wg       sync.WaitGroup
 	)
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		inferSig, inferErr = o.inferPlane.Signals(r.Context())
-	}()
+	if o.inferSignals != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			inferSig, inferErr = o.inferSignals.Signals(r.Context())
+		}()
+	} else {
+		inferErr = ErrUnsupportedOperation
+	}
+	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		toolSig, toolErr = o.actorPlane.Signals(r.Context())
