@@ -50,12 +50,15 @@ const (
 	ActorBackendKubectlATE ActorBackend = "kubectl-ate"
 	// ActorBackendATEAPIHTTP is Topology 1: drives an ateapi HTTP bridge.
 	ActorBackendATEAPIHTTP ActorBackend = "ateapi-http"
+	// ActorBackendATEAPIGRPC is Topology 1: calls substrate.ateapi.v1.Control
+	// directly over gRPC with CA/mTLS and projected SA JWT bearer tokens.
+	ActorBackendATEAPIGRPC ActorBackend = "ateapi-grpc"
 )
 
 // Valid reports whether b is a recognized ActorBackend.
 func (b ActorBackend) Valid() bool {
 	switch b {
-	case ActorBackendToolExecutor, ActorBackendKubectlATE, ActorBackendATEAPIHTTP:
+	case ActorBackendToolExecutor, ActorBackendKubectlATE, ActorBackendATEAPIHTTP, ActorBackendATEAPIGRPC:
 		return true
 	default:
 		return false

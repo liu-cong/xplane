@@ -85,6 +85,10 @@ type Config struct {
 	Atespace          string
 	ATEEndpoint       string
 	ATETokenFile      string
+	ATECAFile         string
+	ATEClientCertFile string
+	ATEClientKeyFile  string
+	ATEServerName     string
 	WakeURLTemplate   string
 	KubectlPath       string
 	CommandRunner     CommandRunner
@@ -698,6 +702,27 @@ func (o *CrossPlaneOrchestrator) initPlanes(cfg Config, ctrl controlHTTPHelper) 
 				return err
 			}
 			o.actorPlane = p
+		case ActorBackendATEAPIGRPC:
+			p, err := NewATEAPIGRPCActorPlane(ATEAPIGRPCConfig{
+				Endpoint:        cfg.ATEEndpoint,
+				Atespace:        cfg.Atespace,
+				CAFile:          cfg.ATECAFile,
+				ClientCertFile:  cfg.ATEClientCertFile,
+				ClientKeyFile:   cfg.ATEClientKeyFile,
+				ServerName:      cfg.ATEServerName,
+				TokenFile:       cfg.ATETokenFile,
+				WakeURLTemplate: cfg.WakeURLTemplate,
+				HTTPClient:      o.controlClient,
+				SuspendBreaker:  o.suspendBreaker,
+				ResumeBreaker:   o.resumeBreaker,
+				ControlHelper:   ctrl,
+				OnFailOpen:      ctrl.onFailOpen,
+				Timeout:         o.controlTimeout,
+			})
+			if err != nil {
+				return err
+			}
+			o.actorPlane = p
 		}
 	}
 
@@ -846,6 +871,9 @@ func (o *CrossPlaneOrchestrator) Close() {
 	o.routeMu.Unlock()
 
 	o.bgWG.Wait()
+	if closer, ok := o.actorPlane.(io.Closer); ok {
+		_ = closer.Close()
+	}
 }
 
 // Metrics returns a point-in-time snapshot of orchestrator metrics.
