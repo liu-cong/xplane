@@ -4,18 +4,18 @@ This document defines the boundaries and invariants of **xplane**. Every protoco
 
 ## Scope
 
-`xplane` sits between agent clients (synchronous or async-native) and two specialized execution planes:
+`xplane` sits between agent clients (synchronous OpenAI or async-native background clients) and two specialized execution planes:
 
-1. **Inference Plane**: An HTTP async inference gateway / adapter speaking the `xplane` inference contract (`POST /v1/inference/background`, `202` wait headers, `KVHint` offload/prefetch, and `llm-d-async` `ResultMessage` push completions) in front of `llm-d-async` workers and `llm-d-router`.
-2. **Tool Execution Plane**: Asynchronous sandbox and tool execution controllers such as `tool_executor` and Agent Substrate (`go.ate.dev/substrate`).
+1. **Inference Plane**: Supports two upstream contracts selected by `--infer-mode` (see [README.md](../README.md#inference-apis) for the compatibility matrix):
+   - **Synchronous backends** (`direct-sync`, such as `vLLM` or `llm-d-router`): Serve synchronous clients only via direct API forwarding, buffering full responses up to `--max-body-bytes`.
+   - **Asynchronous backends** (`async-gateway`, fronting `llm-d-async` workers and `llm-d-router`): Serve native background clients (`POST /v1/inference/background`) and bridge async results to synchronous clients.
+2. **Tool Execution Plane**: Sandbox and tool execution controllers such as async `tool_executor` and Agent Substrate (`go.ate.dev/substrate`).
 
-`xplane` inspects in-band `202 Accepted` telemetry, intercepts authenticated Frame-1 and completion callbacks, tracks bounded cross-plane session state, and issues advisory lifecycle hints (`SuspendActor`, `PrewarmActor`, `KVHint` offload/prefetch) to eliminate idle compute and GPU HBM waste.
+`xplane` uses backend signals (Principle 1) to track bounded session state and issue advisory actor and KV hints, reducing idle compute and GPU HBM waste.
 
 ## Explicit Non-Goals
 
-- **Not a model server or GPU scheduler**: `xplane` never holds KV cache blocks, schedules GPU batches, or runs tokenizers.
-- **Not a token-by-token streaming proxy**: In Sync-to-Async mode, `stream: true` buffers until async completion arrives before emitting OpenAI SSE frames. True incremental token streaming requires an SSE proxy ahead of the model server.
-- **Not a sandbox hypervisor**: `xplane` never snapshots container memory, mounts filesystems, or executes user commands.
+- **Not a token-by-token streaming proxy**: For synchronous clients, both adapters buffer the full response before writing it, even for `stream: true`. SSE changes the framing, not when the first token arrives.
 - **Not a distributed consensus store**: Waiters, callback routes, and session state live in process memory (`replicas: 1` by default). Horizontal scaling requires either a shared route store or per-pod `--self-url` with session-affine routing.
 - **Not an authz source of truth**: `xplane` enforces zero-trust boundary parsing, callback token authentication, anti-SSRF rules, and atespace allowlists, while forwarding caller `Authorization` headers to upstream planes.
 
@@ -26,10 +26,10 @@ flowchart TD
     classDef p fill:#e8f5e9,stroke:#2e7d32,color:#1b5e20
     classDef s fill:#e3f2fd,stroke:#1565c0,color:#0d47a1
 
-    P1["1. Symmetric Dual-Plane Async + In-Band 202 Signals"]:::p
+    P1["1. Use Signals from Each Backend"]:::p
     P2["2. Advisory & Fail-Open Always"]:::p
     P3["3. Clear Plane Ownership Boundaries"]:::p
-    P4["4. Sync-to-Async Compatibility Bridge"]:::s
+    P4["4. Separate Forwarding, Submission & Result Delivery"]:::s
     P5["5. Hysteresis, Refcounting & Anti-Flapping"]:::s
     P6["6. Runtime Abstraction via tool_executor"]:::s
     P7["7. Zero-Trust Identity, Auth & Anti-SSRF"]:::p
@@ -42,9 +42,9 @@ flowchart TD
     P7 --> P8
 ```
 
-### 1. Symmetric Dual-Plane Async + In-Band `202` Signals
+### 1. Use Signals from Each Backend
 
-Both the inference gateway and the tool executor follow the same asynchronous admission pattern: accept work immediately with HTTP `202 Accepted`, advertise wait estimates and queue depth in response headers (`X-LLM-Wait-Estimate-Ms`, `X-LLM-Queue-Depth`, `X-Tool-Wait-Estimate-Ms`, `X-Tool-Queue-Depth`), and deliver results via callback. In-band headers avoid a separate side-channel telemetry broker while keeping wait estimates fresh.
+`xplane` reads wait and queue signals from each backend instead of requiring a separate telemetry broker. Async backends (`async-gateway` and `tool-executor`) return HTTP `202 Accepted` with wait and depth headers (`X-LLM-Wait-Estimate-Ms`, `X-LLM-Queue-Depth`, `X-Tool-Wait-Estimate-Ms`, `X-Tool-Queue-Depth`). When `--self-url` is set, `xplane` intercepts `async-gateway` completion callbacks and optional inference Frame-1 events. From `tool-executor`, `xplane` intercepts only tool completion callbacks. On `direct-sync`, `202` responses and callbacks do not apply. Instead, `xplane` reads optional `--router-plugin-url` predictions or upstream response headers.
 
 ### 2. Advisory and Fail-Open Always
 
@@ -56,17 +56,17 @@ Each component owns one authoritative state domain:
 
 - **Inference plane** owns GPU batching, KV residency tiers (`HBM`, `DRAM`, `G3`, `EVICTED`), and inference queueing.
 - **Tool plane** owns sandbox containers, checkpoint/restore execution, stateless pod-pool routing, and tool queueing.
-- **xplane** owns cross-plane session correlation, hysteresis timers, optimization policy (`O1`-`O6`), and Sync-to-Async request bridging.
+- **xplane** owns cross-plane session correlation, hysteresis timers, optimization policy (`O1`-`O6`), direct API forwarding, async submission, and result delivery.
 
-### 4. Sync-to-Async Compatibility Bridge
+### 4. Separate Forwarding, Submission, and Result Delivery
 
-Synchronous OpenAI clients calling `/v1/chat/completions` or `/v1/responses` are bridged transparently onto `POST /v1/inference/background`. `xplane` forwards the raw JSON body verbatim in `payload`, relays the upstream `ResultMessage` body and HTTP status code verbatim, maps `DEADLINE_EXCEEDED` to `504` and transport errors to `502`, and emits buffered OpenAI SSE framing when `stream: true` is requested.
+`xplane` separates work submission from result delivery. On `direct-sync`, `xplane` forwards synchronous requests straight to the backend. On `async-gateway`, both background and synchronous callers share one background submission path (`POST /v1/inference/background`). For background clients, `xplane` returns `202 Accepted`, and completions go to the client callback. For synchronous clients, `xplane` waits on the client's behalf and writes the buffered response, using SSE framing for `stream: true`. On bridged async failures, `xplane` maps `DEADLINE_EXCEEDED` to `504` and transport errors to `502`. With `--in-actor-replay=true`, either adapter replays settled synchronous responses by `X-Agent-Call-Id`.
 
 ### 5. Hysteresis, Refcounting, and Anti-Flapping
 
 `xplane` prevents suspend/resume thrashing with four mechanisms:
 
-- **In-flight refcounts** (`inFlightLLM`, `inFlightTools`): Held across both sync-bridged and async-native turns until completion or TTL expiry. Never suspend an actor while any tool or LLM turn is active.
+- **In-flight refcounts** (`inFlightLLM`, `inFlightTools`): Track active turns until completion or callback TTL expiry. Async calls without `--self-url` leave callbacks untracked and release on `202`. Idle sweeps never suspend an actor while any tracked turn is active.
 - **Epoch generation guard**: Every new request or admin bind bumps a monotonic `epoch`, invalidating stale stop-grace timers and stale idle candidates.
 - **Stop-grace dwell timer**: After `finish_reason=stop`, wait `--stop-grace` before suspending `tool-executor` actors.
 - **Single-flight barriers** (`suspendDone`, `prewarmDone`): Linearize Frame-1 pre-warms, incoming tool calls, and admin deletes behind in-flight suspends.

@@ -6,16 +6,31 @@ Agentic workloads alternate between two expensive, mutually blocking resource pl
 
 ## Why xplane
 
-- **One codebase for Topology 2 and Topology 1**:
-  - **Topology 2 (default)**: `--infer-mode=async-gateway`, `--actor-backend=tool-executor`, `--kv-backend=kv-api`. Coordinates async inference gateways (`llm-d-async` / `llm-d-router`) and `tool_executor` using HTTP `202` headers, Frame-1 pre-warming (`O2`), and Sync-to-Async buffered SSE bridging.
-  - **Topology 1 (in-actor always-on)**: `--infer-mode=direct-sync`, `--actor-backend=kubectl-ate` (or `ateapi-http`), `--kv-backend=session-control`, `--in-actor-replay=true`. Detaches long LLM calls from the actor socket, suspends the actor mid-LLM wait, replays settled responses via bounded `X-Agent-Call-Id` storage with zero duplicate inference, supports `open-loop-timer` and `demand-wake` prewarm strategies, and triggers Plane B KV offload directly from LLM response headers or `--router-plugin-url`.
+- **Composable planes**: Combine inference, actor, KV, and policy flags independently. Two common examples:
+  - **Topology 2 (default)**: `--infer-mode=async-gateway`, `--actor-backend=tool-executor`, `--kv-backend=kv-api`. Uses HTTP `202` wait headers and Frame-1 (`O2`) callbacks.
+  - **Topology 1 (in-actor)**: `--infer-mode=direct-sync`, `--actor-backend=kubectl-ate` (or `ateapi-http`), `--kv-backend=session-control`, `--in-actor-replay=true`. Detaches long LLM waits to suspend actors, replays settled responses from a bounded cache, and reads `--router-plugin-url` or response-header hints.
 - **Reclaims idle compute and GPU HBM without coupling planes**: Suspends actors during long LLM waits (`O1`), overlaps actor restore via Frame-1 (`O2`), `open-loop-timer`, or `demand-wake`, skips actor pre-warming when Frame-1 marks a tool stateless (`O3`), offloads KV cache during long tool executions (`O4`), sweeps idle sessions (`O5`), and prefetches KV cache on reopen (`O6`).
 - **Live admin controls and real-time SSE decision feed**: Toggle `O1`-`O6`, `--in-actor-replay`, prewarm modes, and thresholds atomically at runtime via `GET`/`POST /v1alpha/config` and stream cross-plane decisions over `GET /v1alpha/events` (`text/event-stream`) with non-blocking slow-subscriber protection.
 - **Advisory and fail-open by design**: Independent generation-guarded circuit breakers isolate control-plane `5xx` and transport failures so live data-plane traffic never stalls.
 - **Zero-trust boundaries and bounded memory**: Separated data (`--addr`) and admin (`--admin-addr`) listeners, per-request cryptographic callback tokens, dial-time anti-SSRF callback policies, DNS-1123 atespace allowlists, capped sessions (`--max-sessions`), bounded replay cache (`--replay-max-entries`, `--replay-ttl`), idle session GC, and fixed-capacity ring-buffer metrics.
 - **Stdlib-only Go binary**: Zero third-party dependencies, multi-arch distroless container build, and fast `-race` test suite.
 
+## Inference APIs
+
+`--infer-mode` selects the inference adapter, not the deployment topology. Sync clients call `POST /v1/chat/completions` or `POST /v1/responses`. Background clients call `POST /v1/inference/background`.
+
+| Backend (`--infer-mode`) | Sync clients | Background clients |
+| --- | --- | --- |
+| `direct-sync` | Forward to the same endpoint on `--infer-url` | `501 Not Implemented` |
+| `async-gateway` (default) | Wait for completion and reply inline (requires `--self-url`) | Return `202 Accepted`, then deliver the result by callback |
+
+With `async-gateway`, `xplane` submits a background job for either client API. The client endpoint determines how `xplane` returns the result.
+
+For sync clients, `xplane` buffers the full response on either backend, even with `stream: true`. Set `--in-actor-replay=true` to enable `X-Agent-Call-Id` replay on either sync endpoint.
+
 ## Architecture
+
+The diagram below shows the default Topology 2 configuration (`--infer-mode=async-gateway`, `--actor-backend=tool-executor`, `--kv-backend=kv-api`).
 
 ```mermaid
 flowchart LR
