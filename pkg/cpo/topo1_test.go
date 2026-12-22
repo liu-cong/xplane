@@ -1378,7 +1378,7 @@ func TestRegressions_B1_B2_B3_I4_I5_I6_I7_I9_I10_Nits(t *testing.T) {
 			protocol.HeaderToolWaitEstimateMs:   []string{"3000"},
 			protocol.HeaderKVOffloadRecommended: []string{"true"},
 		}
-		orch.maybeTriggerResponsePlaneB("s-i6", turn1.Epoch, 1, hdr, ResponseCompleteHints{})
+		orch.maybeTriggerResponsePlaneB("s-i6", turn1.Epoch, 1, hdr, ResponseCompleteHints{}, nil)
 		time.Sleep(40 * time.Millisecond)
 		if kvCalls.Load() != 0 {
 			t.Fatalf("I6: late response Plane B archived KV %d times while Turn 2 was in flight", kvCalls.Load())

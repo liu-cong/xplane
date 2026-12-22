@@ -1727,7 +1727,7 @@ func (o *CrossPlaneOrchestrator) handleSyncInfer(w http.ResponseWriter, r *http.
 			o.engine.EndLLMRequest(asyncReq.SessionID, fr, func(aID string, done chan struct{}) {
 				o.executeStopGraceSuspend(asyncReq.SessionID, aID, done, asyncReq.TurnIndex)
 			})
-			o.maybeTriggerResponsePlaneB(asyncReq.SessionID, beginRes.Epoch, asyncReq.TurnIndex, resHdrs, ResponseCompleteHints{})
+			o.maybeTriggerResponsePlaneB(asyncReq.SessionID, beginRes.Epoch, asyncReq.TurnIndex, resHdrs, ResponseCompleteHints{}, res.RawBody)
 			o.triggerActorPrewarm(o.ctx, asyncReq.SessionID, true, "demand_wake_on_complete", asyncReq.TurnIndex, callID)
 		}()
 
@@ -1821,7 +1821,7 @@ func (o *CrossPlaneOrchestrator) handleSyncInfer(w http.ResponseWriter, r *http.
 		if res.KVTierAfter.Valid() {
 			o.engine.MarkKVTier(asyncReq.SessionID, res.KVTierAfter)
 		}
-		o.maybeTriggerResponsePlaneB(asyncReq.SessionID, beginRes.Epoch, asyncReq.TurnIndex, stringMapToHeader(res.Headers), ResponseCompleteHints{})
+		o.maybeTriggerResponsePlaneB(asyncReq.SessionID, beginRes.Epoch, asyncReq.TurnIndex, stringMapToHeader(res.Headers), ResponseCompleteHints{}, res.RawBody)
 	}
 
 	httpStatus := mapAsyncStatusCode(res)

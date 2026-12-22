@@ -217,6 +217,41 @@ func TestTopo1FlagsAndBuildOrchestrator(t *testing.T) {
 		t.Fatalf("CLI explicit zero reverted to defaults: %+v", zrt)
 	}
 
+	// Unconditional suspend flag must propagate cleanly for predictor-free Topo 1.
+	uncondCfg, err := parseFlags([]string{
+		"--infer-mode=direct-sync",
+		"--infer-url=http://127.0.0.1:8000",
+		"--actor-backend=kubectl-ate",
+		"--kv-backend=session-control",
+		"--in-actor-replay=true",
+		"--unconditional-suspend=true",
+	}, io.Discard)
+	if err != nil {
+		t.Fatalf("parseFlags unconditional-suspend: %v", err)
+	}
+	uncondOrch, err := buildOrchestrator(uncondCfg)
+	if err != nil {
+		t.Fatalf("buildOrchestrator unconditional-suspend: %v", err)
+	}
+	defer uncondOrch.Close()
+	if !uncondOrch.RuntimeConfig().UnconditionalSuspend {
+		t.Fatalf("expected UnconditionalSuspend=true, got %+v", uncondOrch.RuntimeConfig())
+	}
+
+	// ateapi-grpc must fail hard at boundary when --ate-endpoint is missing.
+	grpcNoEP, err := parseFlags([]string{
+		"--infer-mode=direct-sync",
+		"--infer-url=http://127.0.0.1:8000",
+		"--actor-backend=ateapi-grpc",
+		"--kv-backend=session-control",
+	}, io.Discard)
+	if err != nil {
+		t.Fatalf("parseFlags ateapi-grpc: %v", err)
+	}
+	if _, err := buildOrchestrator(grpcNoEP); err == nil {
+		t.Fatal("expected ateapi-grpc without --ate-endpoint to fail")
+	}
+
 	// Invalid backend mode must fail hard at boundary.
 	badCfg := cfg
 	badCfg.inferMode = "invalid-mode"

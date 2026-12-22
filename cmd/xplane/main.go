@@ -62,6 +62,7 @@ type cliConfig struct {
 	suspendThresholdMs    float64
 	kvOffloadThresholdMs  float64
 	inActorReplay         bool
+	unconditionalSuspend  bool
 	prewarmMode           string
 	prewarmLeadMs         float64
 	suspendThresholdSet   bool
@@ -121,6 +122,7 @@ func parseFlags(args []string, stderr io.Writer) (cliConfig, error) {
 	fs.Float64Var(&cfg.suspendThresholdMs, "suspend-threshold-ms", protocol.DefaultSuspendThresholdMs, "Minimum X-LLM-Wait-Estimate-Ms to trigger O1 actor suspend")
 	fs.Float64Var(&cfg.kvOffloadThresholdMs, "kv-offload-threshold-ms", protocol.DefaultKVOffloadThresholdMs, "Minimum X-Tool-Wait-Estimate-Ms to trigger O4 KV offload")
 	fs.BoolVar(&cfg.inActorReplay, "in-actor-replay", false, "Enable Topology 1 mid-LLM suspend + X-Agent-Call-Id replay for in-actor-agent harnesses")
+	fs.BoolVar(&cfg.unconditionalSuspend, "unconditional-suspend", false, "Unconditionally suspend actors during LLM inference and offload KV on observed tool_calls without a latency predictor proxy")
 	fs.StringVar(&cfg.prewarmMode, "prewarm-mode", string(protocol.PrewarmModeFrame1), "Actor prewarm strategy: frame1 | open-loop-timer | demand-wake")
 	fs.Float64Var(&cfg.prewarmLeadMs, "prewarm-lead-ms", protocol.DefaultPrewarmLeadMs, "Lead time in ms before E[T_llm_ms] for open-loop-timer actor prewarm")
 	fs.IntVar(&cfg.replayMaxEntries, "replay-max-entries", replay.DefaultMaxEntries, "Maximum entries cached in the X-Agent-Call-Id replay store")
@@ -180,6 +182,7 @@ func buildOrchestrator(cfg cliConfig) (*cpo.CrossPlaneOrchestrator, error) {
 	flags.SessionIdleSleep = cfg.o5
 	flags.SessionInvokeKVPrewarm = cfg.o6
 	flags.InActorReplay = cfg.inActorReplay
+	flags.UnconditionalSuspend = cfg.unconditionalSuspend
 	flags.PrewarmMode = protocol.PrewarmMode(strings.ToLower(strings.TrimSpace(cfg.prewarmMode)))
 	if cfg.prewarmLeadSet {
 		flags.SetPrewarmLeadMs(cfg.prewarmLeadMs)

@@ -57,6 +57,7 @@ type RuntimeConfigPatch struct {
 	SessionIdleSleep         *bool                 `json:"session_idle_sleep,omitempty"`
 	SessionInvokeKVPrewarm   *bool                 `json:"session_invoke_kv_prewarm,omitempty"`
 	InActorReplay            *bool                 `json:"in_actor_replay,omitempty"`
+	UnconditionalSuspend     *bool                 `json:"unconditional_suspend,omitempty"`
 	PrewarmMode              *protocol.PrewarmMode `json:"prewarm_mode,omitempty"`
 	PrewarmLeadMs            *float64              `json:"prewarm_lead_ms,omitempty"`
 	SuspendThresholdMs       *float64              `json:"suspend_threshold_ms,omitempty"`
@@ -148,6 +149,9 @@ func (o *CrossPlaneOrchestrator) handlePostConfig(w http.ResponseWriter, r *http
 		}
 		if patch.InActorReplay != nil {
 			f.InActorReplay = *patch.InActorReplay
+		}
+		if patch.UnconditionalSuspend != nil {
+			f.UnconditionalSuspend = *patch.UnconditionalSuspend
 		}
 		if patch.PrewarmMode != nil {
 			if !patch.PrewarmMode.Valid() {

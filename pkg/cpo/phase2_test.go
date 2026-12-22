@@ -565,3 +565,241 @@ func TestTopo1_StreamingSSE_Frame1WakeMidStream_AndExactReplay(t *testing.T) {
 		}
 	})
 }
+
+func TestTopo1_PredictorFree_UnconditionalSuspend_Frame1Wake_AndObservedToolCallKVOffload(t *testing.T) {
+	t.Parallel()
+
+	t.Run("SuspendThresholdZero_ZeroPredictorHeaders_SSEFrame1AndToolCallKVOffload", func(t *testing.T) {
+		t.Parallel()
+
+		chunk1 := "data: {\"id\":\"chatcmpl-pf\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"checking\"},\"finish_reason\":null}]}\n\n"
+		chunk2 := "data: {\"id\":\"chatcmpl-pf\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_pf\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"\"}}]},\"finish_reason\":null}]}\n\n"
+		chunk3 := "data: {\"id\":\"chatcmpl-pf\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+		wantSSE := chunk1 + chunk2 + chunk3
+
+		releaseTail := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releaseTail) }) }
+		var doneSent atomic.Bool
+		var turn atomic.Int32
+		var archiveCalls atomic.Int32
+		var prefetchCalls atomic.Int32
+
+		// Combined upstream vLLM/EPP server with ZERO latency predictor headers.
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/archive"):
+				archiveCalls.Add(1)
+				w.WriteHeader(http.StatusOK)
+				return
+			case strings.HasSuffix(r.URL.Path, "/prefetch"):
+				prefetchCalls.Add(1)
+				w.WriteHeader(http.StatusOK)
+				return
+			case r.URL.Path == "/v1/chat/completions":
+				if turn.Add(1) == 1 {
+					flusher := w.(http.Flusher)
+					w.Header().Set("Content-Type", "text/event-stream")
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, chunk1)
+					flusher.Flush()
+					_, _ = io.WriteString(w, chunk2)
+					flusher.Flush()
+					<-releaseTail
+					_, _ = io.WriteString(w, chunk3)
+					flusher.Flush()
+					doneSent.Store(true)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"id":"chatcmpl-t2","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"all done"},"finish_reason":"stop"}]}`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer upstream.Close()
+		defer release()
+
+		actorRec := newRecordingActorPlane()
+		flags := policy.DefaultOptimizationFlags()
+		flags.InActorReplay = true
+		flags.PrewarmMode = protocol.PrewarmModeFrame1
+		flags.SetSuspendThresholdMs(0) // Predictor-free mode via --suspend-threshold-ms=0
+
+		// Note: RouterPluginURL is intentionally EMPTY (zero router-predictor-proxy).
+		orch, err := New(Config{
+			InferGatewayURL:   upstream.URL,
+			InferMode:         InferModeDirectSync,
+			ActorPlane:        actorRec,
+			KVBackend:         KVBackendSessionControl,
+			SessionControlURL: upstream.URL,
+			Flags:             flags,
+			SyncTimeout:       10 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer orch.Close()
+
+		dataSrv := httptest.NewServer(orch.DataHandler())
+		defer dataSrv.Close()
+
+		payload1 := `{"session_id":"s-pf-zero","model":"qwen3","stream":true,"messages":[{"role":"user","content":"run tool"}]}`
+		req1, _ := http.NewRequest(http.MethodPost, dataSrv.URL+"/v1/chat/completions", strings.NewReader(payload1))
+		req1.Header.Set("Content-Type", "application/json")
+		req1.Header.Set(protocol.HeaderTargetActor, "default/actor-pf")
+		req1.Header.Set(protocol.HeaderAgentCallID, "pf-zero:1:1")
+
+		resp1, err := http.DefaultClient.Do(req1)
+		if err != nil {
+			t.Fatalf("turn1 detach: %v", err)
+		}
+		_ = resp1.Body.Close()
+		if resp1.StatusCode != http.StatusServiceUnavailable || resp1.Header.Get(protocol.HeaderCPOSuspended) != "true" {
+			t.Fatalf("predictor-free suspend = %d suspended=%q, want 503 true", resp1.StatusCode, resp1.Header.Get(protocol.HeaderCPOSuspended))
+		}
+		if resp1.Header.Get(protocol.HeaderLLMWaitEstimateMs) != "" {
+			t.Fatalf("unexpected X-LLM-Wait-Estimate-Ms header in predictor-free mode: %q", resp1.Header.Get(protocol.HeaderLLMWaitEstimateMs))
+		}
+
+		// Mid-stream Frame-1 wake MUST fire before [DONE] with zero predictor headers.
+		select {
+		case reason := <-actorRec.resumeCh:
+			if reason != "topo1_sse_frame1_prewarm" {
+				t.Fatalf("wake reason = %q, want topo1_sse_frame1_prewarm", reason)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("predictor-free Frame-1 wake did not fire before [DONE]")
+		}
+		if doneSent.Load() {
+			t.Fatal("Frame-1 wake fired after [DONE]")
+		}
+
+		// Finish upstream stream -> observed tool_calls MUST trigger KV offload with zero predictor headers!
+		release()
+		waitUntil(t, 2*time.Second, func() bool {
+			m := orch.Metrics()
+			return archiveCalls.Load() == 1 && m.ResponsePlaneBTriggers == 1 && m.KVOffloadsTriggered == 1
+		}, "predictor-free observed tool_calls KV offload")
+
+		// Verify exact SSE replay works cleanly.
+		reqReplay, _ := http.NewRequest(http.MethodPost, dataSrv.URL+"/v1/chat/completions", strings.NewReader(payload1))
+		reqReplay.Header.Set("Content-Type", "application/json")
+		reqReplay.Header.Set(protocol.HeaderTargetActor, "default/actor-pf")
+		reqReplay.Header.Set(protocol.HeaderAgentCallID, "pf-zero:1:1")
+		respReplay, err := http.DefaultClient.Do(reqReplay)
+		if err != nil {
+			t.Fatalf("turn1 replay: %v", err)
+		}
+		gotSSE, _ := io.ReadAll(respReplay.Body)
+		_ = respReplay.Body.Close()
+		if respReplay.StatusCode != http.StatusOK || !bytes.Equal(gotSSE, []byte(wantSSE)) {
+			t.Fatalf("replay status=%d body=%q, want 200 %q", respReplay.StatusCode, string(gotSSE), wantSSE)
+		}
+
+		// Next turn on the same session MUST prefetch KV back to HBM.
+		req2, _ := http.NewRequest(http.MethodPost, dataSrv.URL+"/v1/chat/completions",
+			strings.NewReader(`{"session_id":"s-pf-zero","model":"qwen3","stream":false,"messages":[{"role":"tool","content":"ok"}]}`))
+		req2.Header.Set("Content-Type", "application/json")
+		req2.Header.Set(protocol.HeaderTargetActor, "default/actor-pf")
+		req2.Header.Set(protocol.HeaderAgentCallID, "pf-zero:2:1")
+		resp2, err := http.DefaultClient.Do(req2)
+		if err != nil {
+			t.Fatalf("turn2 request: %v", err)
+		}
+		_ = resp2.Body.Close()
+		waitUntil(t, 2*time.Second, func() bool {
+			return prefetchCalls.Load() >= 1 && orch.Metrics().KVPrefetchesTriggered >= 1
+		}, "turn2 KV prefetch back to HBM")
+	})
+
+	t.Run("UnconditionalSuspendFlag_StopSkipsKVOffload_FunctionCallOffloadsKV", func(t *testing.T) {
+		t.Parallel()
+
+		var archiveCalls atomic.Int32
+		var respBody atomic.Value
+		respBody.Store(`{"id":"chatcmpl-stop","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}]}`)
+
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/archive") {
+				archiveCalls.Add(1)
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, respBody.Load().(string))
+		}))
+		defer upstream.Close()
+
+		actorRec := newRecordingActorPlane()
+		flags := policy.DefaultOptimizationFlags()
+		flags.InActorReplay = true
+		flags.UnconditionalSuspend = true // Default SuspendThresholdMs=500, overridden unconditionally
+		flags.PrewarmMode = protocol.PrewarmModeDemandWake
+
+		orch, err := New(Config{
+			InferGatewayURL:   upstream.URL,
+			InferMode:         InferModeDirectSync,
+			ActorPlane:        actorRec,
+			KVBackend:         KVBackendSessionControl,
+			SessionControlURL: upstream.URL,
+			Flags:             flags,
+			SyncTimeout:       10 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer orch.Close()
+
+		dataSrv := httptest.NewServer(orch.DataHandler())
+		defer dataSrv.Close()
+
+		// 1. Plain finish_reason=stop response: unconditionally suspends actor,
+		// wakes on completion, and MUST NOT trigger KV offload (no tool_calls).
+		reqStop, _ := http.NewRequest(http.MethodPost, dataSrv.URL+"/v1/chat/completions",
+			strings.NewReader(`{"session_id":"s-pf-uncond","model":"qwen3","messages":[{"role":"user","content":"hi"}]}`))
+		reqStop.Header.Set("Content-Type", "application/json")
+		reqStop.Header.Set(protocol.HeaderTargetActor, "default/actor-u")
+		reqStop.Header.Set(protocol.HeaderAgentCallID, "u:1:1")
+		r1, err := http.DefaultClient.Do(reqStop)
+		if err != nil {
+			t.Fatalf("stop turn: %v", err)
+		}
+		_ = r1.Body.Close()
+		if r1.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("unconditional suspend status = %d, want 503", r1.StatusCode)
+		}
+		select {
+		case <-actorRec.resumeCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("actor not woken after stop turn")
+		}
+		waitUntil(t, time.Second, func() bool {
+			snap, ok := orch.engine.GetSession("s-pf-uncond")
+			return ok && snap.InFlightLLM == 0
+		}, "stop turn completed")
+		if archiveCalls.Load() != 0 {
+			t.Fatalf("plain stop response unexpectedly offloaded KV: archiveCalls=%d", archiveCalls.Load())
+		}
+
+		// 2. Responses API function_call response (zero predictor headers):
+		// unconditionally suspends actor AND triggers KV offload!
+		respBody.Store(`{"id":"resp-fc","object":"response","output":[{"id":"fc_1","type":"function_call","name":"bash","arguments":"{\"cmd\":\"echo hi\"}"}]}`)
+		reqFC, _ := http.NewRequest(http.MethodPost, dataSrv.URL+"/v1/responses",
+			strings.NewReader(`{"session_id":"s-pf-uncond","model":"gpt-5","input":"run echo"}`))
+		reqFC.Header.Set("Content-Type", "application/json")
+		reqFC.Header.Set(protocol.HeaderTargetActor, "default/actor-u")
+		reqFC.Header.Set(protocol.HeaderAgentCallID, "u:2:1")
+		r2, err := http.DefaultClient.Do(reqFC)
+		if err != nil {
+			t.Fatalf("function_call turn: %v", err)
+		}
+		_ = r2.Body.Close()
+		if r2.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("unconditional suspend turn2 status = %d, want 503", r2.StatusCode)
+		}
+		waitUntil(t, 2*time.Second, func() bool {
+			return archiveCalls.Load() == 1 && orch.Metrics().KVOffloadsTriggered == 1
+		}, "Responses API observed function_call KV offload")
+	})
+}
