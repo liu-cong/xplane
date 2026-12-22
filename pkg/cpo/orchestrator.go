@@ -133,7 +133,11 @@ type Metrics struct {
 	HopSamplesTotal          int64                         `json:"hop_samples_total"`
 	HopRingCapacity          int                           `json:"hop_ring_capacity"`
 	InferBreaker             policy.CircuitBreakerSnapshot `json:"infer_breaker"`
-	ToolBreaker              policy.CircuitBreakerSnapshot `json:"tool_breaker"`
+	SuspendBreaker           policy.CircuitBreakerSnapshot `json:"suspend_breaker"`
+	ResumeBreaker            policy.CircuitBreakerSnapshot `json:"resume_breaker"`
+	// ToolBreaker mirrors SuspendBreaker for backwards compatibility with
+	// callers and dashboards predating the suspend/resume breaker split.
+	ToolBreaker policy.CircuitBreakerSnapshot `json:"tool_breaker"`
 }
 
 type syncRoute struct {
@@ -188,6 +192,17 @@ func isActorGoneError(err error) bool {
 	var se *controlStatusError
 	if errors.As(err, &se) {
 		return se.statusCode == http.StatusNotFound || se.statusCode == http.StatusGone
+	}
+	return false
+}
+
+func isResourceExhaustedError(err error) bool {
+	if errors.Is(err, ErrResourceExhausted) {
+		return true
+	}
+	var se *controlStatusError
+	if errors.As(err, &se) {
+		return se.statusCode == http.StatusTooManyRequests
 	}
 	return false
 }
@@ -287,7 +302,8 @@ type CrossPlaneOrchestrator struct {
 	allowlist         *protocol.AtespaceAllowlist
 	engine            *policy.Engine
 	inferBreaker      *policy.CircuitBreaker
-	toolBreaker       *policy.CircuitBreaker
+	suspendBreaker    *policy.CircuitBreaker
+	resumeBreaker     *policy.CircuitBreaker
 	callbackTTL       time.Duration
 	reconcileInterval time.Duration
 	controlTimeout    time.Duration
@@ -527,7 +543,12 @@ func New(cfg Config) (*CrossPlaneOrchestrator, error) {
 		Cooldown:         cfg.BreakerCooldown,
 		Now:              nowFn,
 	})
-	toolBreaker := policy.NewCircuitBreaker(policy.CircuitBreakerConfig{
+	suspendBreaker := policy.NewCircuitBreaker(policy.CircuitBreakerConfig{
+		FailureThreshold: cfg.BreakerThreshold,
+		Cooldown:         cfg.BreakerCooldown,
+		Now:              nowFn,
+	})
+	resumeBreaker := policy.NewCircuitBreaker(policy.CircuitBreakerConfig{
 		FailureThreshold: cfg.BreakerThreshold,
 		Cooldown:         cfg.BreakerCooldown,
 		Now:              nowFn,
@@ -548,7 +569,8 @@ func New(cfg Config) (*CrossPlaneOrchestrator, error) {
 		allowlist:         cfg.Allowlist,
 		engine:            eng,
 		inferBreaker:      inferBreaker,
-		toolBreaker:       toolBreaker,
+		suspendBreaker:    suspendBreaker,
+		resumeBreaker:     resumeBreaker,
 		callbackTTL:       cfg.CallbackTTL,
 		reconcileInterval: cfg.ReconcileInterval,
 		controlTimeout:    cfg.ControlTimeout,
@@ -634,7 +656,7 @@ func (o *CrossPlaneOrchestrator) initPlanes(cfg Config, ctrl controlHTTPHelper) 
 	} else {
 		switch o.actorBackend {
 		case ActorBackendToolExecutor:
-			p, err := NewHTTPToolExecutorActorPlane(cfg.ToolExecutorURL, o.httpClient, o.maxBodyBytes, o.toolBreaker, ctrl)
+			p, err := NewHTTPToolExecutorActorPlane(cfg.ToolExecutorURL, o.httpClient, o.maxBodyBytes, o.suspendBreaker, o.resumeBreaker, ctrl)
 			if err != nil {
 				return err
 			}
@@ -648,7 +670,8 @@ func (o *CrossPlaneOrchestrator) initPlanes(cfg Config, ctrl controlHTTPHelper) 
 				WakeURLTemplate: cfg.WakeURLTemplate,
 				HTTPClient:      o.controlClient,
 				RunCmd:          cfg.CommandRunner,
-				Breaker:         o.toolBreaker,
+				SuspendBreaker:  o.suspendBreaker,
+				ResumeBreaker:   o.resumeBreaker,
 				OnFailOpen:      ctrl.onFailOpen,
 				Timeout:         o.controlTimeout,
 			})
@@ -667,7 +690,8 @@ func (o *CrossPlaneOrchestrator) initPlanes(cfg Config, ctrl controlHTTPHelper) 
 				TokenFile:       cfg.ATETokenFile,
 				WakeURLTemplate: cfg.WakeURLTemplate,
 				HTTPClient:      o.controlClient,
-				Breaker:         o.toolBreaker,
+				SuspendBreaker:  o.suspendBreaker,
+				ResumeBreaker:   o.resumeBreaker,
 				ControlHelper:   ctrl,
 			})
 			if err != nil {
@@ -861,7 +885,9 @@ func (o *CrossPlaneOrchestrator) Metrics() Metrics {
 		HopSamplesTotal:          total,
 		HopRingCapacity:          capRing,
 		InferBreaker:             o.inferBreaker.Snapshot(),
-		ToolBreaker:              o.toolBreaker.Snapshot(),
+		SuspendBreaker:           o.suspendBreaker.Snapshot(),
+		ResumeBreaker:            o.resumeBreaker.Snapshot(),
+		ToolBreaker:              o.suspendBreaker.Snapshot(),
 	}
 }
 
@@ -1088,11 +1114,13 @@ func (o *CrossPlaneOrchestrator) serveAdmin(w http.ResponseWriter, r *http.Reque
 
 func (o *CrossPlaneOrchestrator) handleHealthz(w http.ResponseWriter) {
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":            true,
-		"draining":      o.draining.Load(),
-		"uptime_s":      round2(o.now().Sub(o.startedAt).Seconds()),
-		"infer_breaker": o.inferBreaker.State(),
-		"tool_breaker":  o.toolBreaker.State(),
+		"ok":              true,
+		"draining":        o.draining.Load(),
+		"uptime_s":        round2(o.now().Sub(o.startedAt).Seconds()),
+		"infer_breaker":   o.inferBreaker.State(),
+		"suspend_breaker": o.suspendBreaker.State(),
+		"resume_breaker":  o.resumeBreaker.State(),
+		"tool_breaker":    o.suspendBreaker.State(),
 	})
 }
 
@@ -1105,13 +1133,16 @@ func (o *CrossPlaneOrchestrator) handleReadyz(w http.ResponseWriter) {
 		return
 	}
 	inferState := o.inferBreaker.State()
-	toolState := o.toolBreaker.State()
-	degraded := inferState == policy.CircuitOpen || toolState == policy.CircuitOpen
+	suspendState := o.suspendBreaker.State()
+	resumeState := o.resumeBreaker.State()
+	degraded := inferState == policy.CircuitOpen || suspendState == policy.CircuitOpen || resumeState == policy.CircuitOpen
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ready":         true,
-		"degraded":      degraded,
-		"infer_breaker": inferState,
-		"tool_breaker":  toolState,
+		"ready":           true,
+		"degraded":        degraded,
+		"infer_breaker":   inferState,
+		"suspend_breaker": suspendState,
+		"resume_breaker":  resumeState,
+		"tool_breaker":    suspendState,
 	})
 }
 

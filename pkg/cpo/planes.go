@@ -87,6 +87,7 @@ func (b KVBackend) Valid() bool {
 var (
 	ErrUnsupportedOperation = errors.New("cpo: operation not supported by configured backend")
 	ErrActorGone            = errors.New("cpo: actor not found or already reaped")
+	ErrResourceExhausted    = errors.New("cpo: actor backend resource exhausted")
 )
 
 // UpstreamResponse carries a bounded HTTP response from a backend plane.
@@ -243,6 +244,12 @@ func (h controlHTTPHelper) postJSON(
 		}
 		return nil
 	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		if cb != nil {
+			cb.ReleaseProbe(gen)
+		}
+		return fmt.Errorf("%w: %w", ErrResourceExhausted, &controlStatusError{statusCode: resp.StatusCode, targetURL: targetURL})
+	}
 	if resp.StatusCode >= 500 {
 		if cb != nil {
 			cb.RecordFailure(gen)
@@ -319,6 +326,12 @@ func (h controlHTTPHelper) getStatus(
 			cb.RecordSuccess(gen)
 		}
 		return nil
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		if cb != nil {
+			cb.ReleaseProbe(gen)
+		}
+		return fmt.Errorf("%w: %w", ErrResourceExhausted, &controlStatusError{statusCode: resp.StatusCode, targetURL: targetURL})
 	}
 	if resp.StatusCode >= 500 {
 		if cb != nil {
@@ -478,11 +491,12 @@ func (p *HTTPAsyncInferencePlane) Signals(ctx context.Context) (protocol.Autosca
 // HTTPToolExecutorActorPlane is the default Topology 2 ActorPlane targeting
 // an async tool_executor service (/v1/actors/{id}/{suspend,prewarm}, /v1/tools/execute).
 type HTTPToolExecutorActorPlane struct {
-	baseURL      string
-	httpClient   *http.Client
-	maxBodyBytes int64
-	breaker      *policy.CircuitBreaker
-	ctrl         controlHTTPHelper
+	baseURL        string
+	httpClient     *http.Client
+	maxBodyBytes   int64
+	suspendBreaker *policy.CircuitBreaker
+	resumeBreaker  *policy.CircuitBreaker
+	ctrl           controlHTTPHelper
 }
 
 // NewHTTPToolExecutorActorPlane validates baseURL and constructs the Topology 2 ActorPlane.
@@ -490,7 +504,8 @@ func NewHTTPToolExecutorActorPlane(
 	baseURL string,
 	httpClient *http.Client,
 	maxBodyBytes int64,
-	breaker *policy.CircuitBreaker,
+	suspendBreaker *policy.CircuitBreaker,
+	resumeBreaker *policy.CircuitBreaker,
 	ctrl controlHTTPHelper,
 ) (*HTTPToolExecutorActorPlane, error) {
 	trimmed := strings.TrimRight(strings.TrimSpace(baseURL), "/")
@@ -501,11 +516,12 @@ func NewHTTPToolExecutorActorPlane(
 		maxBodyBytes = defaultMaxRequestBodyBytes
 	}
 	return &HTTPToolExecutorActorPlane{
-		baseURL:      trimmed,
-		httpClient:   httpClient,
-		maxBodyBytes: maxBodyBytes,
-		breaker:      breaker,
-		ctrl:         ctrl,
+		baseURL:        trimmed,
+		httpClient:     httpClient,
+		maxBodyBytes:   maxBodyBytes,
+		suspendBreaker: suspendBreaker,
+		resumeBreaker:  resumeBreaker,
+		ctrl:           ctrl,
 	}, nil
 }
 
@@ -515,7 +531,7 @@ func (p *HTTPToolExecutorActorPlane) SuspendActor(ctx context.Context, actorID s
 		return err
 	}
 	target := p.baseURL + "/v1/actors/" + url.PathEscape(actorID) + "/suspend"
-	return p.ctrl.postJSON(ctx, p.breaker, target, payload, nil)
+	return p.ctrl.postJSON(ctx, p.suspendBreaker, target, payload, nil)
 }
 
 func (p *HTTPToolExecutorActorPlane) ResumeActor(ctx context.Context, actorID string, req protocol.ActorActionRequest) error {
@@ -524,7 +540,7 @@ func (p *HTTPToolExecutorActorPlane) ResumeActor(ctx context.Context, actorID st
 		return err
 	}
 	target := p.baseURL + "/v1/actors/" + url.PathEscape(actorID) + "/prewarm"
-	return p.ctrl.postJSON(ctx, p.breaker, target, payload, nil)
+	return p.ctrl.postJSON(ctx, p.resumeBreaker, target, payload, nil)
 }
 
 func (p *HTTPToolExecutorActorPlane) SubmitTool(
@@ -550,7 +566,7 @@ func (p *HTTPToolExecutorActorPlane) NotifySessionState(
 
 func (p *HTTPToolExecutorActorPlane) DeleteSession(ctx context.Context, sessionID string, body []byte) error {
 	target := p.baseURL + "/v1/sessions/" + url.PathEscape(sessionID) + "/state"
-	return p.ctrl.postJSON(ctx, p.breaker, target, body, nil)
+	return p.ctrl.postJSON(ctx, p.suspendBreaker, target, body, nil)
 }
 
 func (p *HTTPToolExecutorActorPlane) Signals(ctx context.Context) (protocol.AutoscalerSignals, error) {

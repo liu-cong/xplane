@@ -290,6 +290,8 @@ type KubectlATEConfig struct {
 	HTTPClient      *http.Client
 	RunCmd          CommandRunner
 	Breaker         *policy.CircuitBreaker
+	SuspendBreaker  *policy.CircuitBreaker
+	ResumeBreaker   *policy.CircuitBreaker
 	OnFailOpen      func()
 	Timeout         time.Duration
 }
@@ -305,7 +307,8 @@ type KubectlATEActorPlane struct {
 	wakeURLTemplate string
 	httpClient      *http.Client
 	runCmd          CommandRunner
-	breaker         *policy.CircuitBreaker
+	suspendBreaker  *policy.CircuitBreaker
+	resumeBreaker   *policy.CircuitBreaker
 	onFailOpen      func()
 	timeout         time.Duration
 }
@@ -357,6 +360,14 @@ func NewKubectlATEActorPlane(cfg KubectlATEConfig) (*KubectlATEActorPlane, error
 	if client == nil {
 		client = &http.Client{Timeout: 15 * time.Second}
 	}
+	suspendBreaker := cfg.SuspendBreaker
+	if suspendBreaker == nil {
+		suspendBreaker = cfg.Breaker
+	}
+	resumeBreaker := cfg.ResumeBreaker
+	if resumeBreaker == nil {
+		resumeBreaker = cfg.Breaker
+	}
 	return &KubectlATEActorPlane{
 		atespace:        atespace,
 		kubectlPath:     kubectlPath,
@@ -365,7 +376,8 @@ func NewKubectlATEActorPlane(cfg KubectlATEConfig) (*KubectlATEActorPlane, error
 		wakeURLTemplate: wakeTpl,
 		httpClient:      client,
 		runCmd:          runner,
-		breaker:         cfg.Breaker,
+		suspendBreaker:  suspendBreaker,
+		resumeBreaker:   resumeBreaker,
 		onFailOpen:      cfg.OnFailOpen,
 		timeout:         cfg.Timeout,
 	}, nil
@@ -404,11 +416,11 @@ func (p *KubectlATEActorPlane) ateArgs(subargs ...string) []string {
 	return args
 }
 
-func (p *KubectlATEActorPlane) runGuarded(ctx context.Context, fn func(context.Context) error) error {
+func (p *KubectlATEActorPlane) runGuarded(ctx context.Context, cb *policy.CircuitBreaker, exemptResourceExhausted bool, fn func(context.Context) error) error {
 	var gen uint64
-	if p.breaker != nil {
+	if cb != nil {
 		var allowed bool
-		allowed, gen = p.breaker.Allow()
+		allowed, gen = cb.Allow()
 		if !allowed {
 			if p.onFailOpen != nil {
 				p.onFailOpen()
@@ -424,25 +436,25 @@ func (p *KubectlATEActorPlane) runGuarded(ctx context.Context, fn func(context.C
 	}
 	err := fn(runCtx)
 	if err == nil {
-		if p.breaker != nil {
-			p.breaker.RecordSuccess(gen)
+		if cb != nil {
+			cb.RecordSuccess(gen)
 		}
 		return nil
 	}
 	if errors.Is(err, context.Canceled) && ctx.Err() != nil {
-		if p.breaker != nil {
-			p.breaker.ReleaseProbe(gen)
+		if cb != nil {
+			cb.ReleaseProbe(gen)
 		}
 		return err
 	}
-	if errors.Is(err, ErrActorGone) {
-		if p.breaker != nil {
-			p.breaker.ReleaseProbe(gen)
+	if errors.Is(err, ErrActorGone) || (exemptResourceExhausted && isResourceExhaustedError(err)) {
+		if cb != nil {
+			cb.ReleaseProbe(gen)
 		}
 		return err
 	}
-	if p.breaker != nil {
-		p.breaker.RecordFailure(gen)
+	if cb != nil {
+		cb.RecordFailure(gen)
 	}
 	if p.onFailOpen != nil {
 		p.onFailOpen()
@@ -468,13 +480,24 @@ func isKubectlActorNotFound(out []byte, err error) bool {
 	return strings.Contains(strings.ToLower(string(out)), "not found")
 }
 
+func isKubectlResourceExhausted(out []byte, err error) bool {
+	if err == nil || errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	combined := strings.ToLower(string(out) + " " + err.Error())
+	return strings.Contains(combined, "resourceexhausted") ||
+		strings.Contains(combined, "resource_exhausted") ||
+		strings.Contains(combined, "resource exhausted") ||
+		strings.Contains(combined, "too many requests")
+}
+
 // SuspendActor invokes `kubectl ate [--endpoint ...] [--token-file ...] suspend actor -a <atespace> <actorName>`.
 func (p *KubectlATEActorPlane) SuspendActor(ctx context.Context, actorID string, _ protocol.ActorActionRequest) error {
 	as, name, err := splitATEActorRef(actorID, p.atespace)
 	if err != nil {
 		return err
 	}
-	return p.runGuarded(ctx, func(runCtx context.Context) error {
+	return p.runGuarded(ctx, p.suspendBreaker, false, func(runCtx context.Context) error {
 		out, err := p.runCmd(runCtx, p.kubectlPath, p.ateArgs("suspend", "actor", "-a", as, name)...)
 		if err != nil {
 			if isKubectlActorNotFound(out, err) {
@@ -493,7 +516,7 @@ func (p *KubectlATEActorPlane) ResumeActor(ctx context.Context, actorID string, 
 	if err != nil {
 		return err
 	}
-	return p.runGuarded(ctx, func(runCtx context.Context) error {
+	return p.runGuarded(ctx, p.resumeBreaker, true, func(runCtx context.Context) error {
 		if p.wakeURLTemplate != "" {
 			wakeURL := formatWakeURL(p.wakeURLTemplate, as, name)
 			req, err := http.NewRequestWithContext(runCtx, http.MethodGet, wakeURL, nil)
@@ -510,6 +533,9 @@ func (p *KubectlATEActorPlane) ResumeActor(ctx context.Context, actorID string, 
 			if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
 				return fmt.Errorf("%w: wake actor %q returned HTTP %d", ErrActorGone, name, resp.StatusCode)
 			}
+			if resp.StatusCode == http.StatusTooManyRequests {
+				return fmt.Errorf("%w: %w", ErrResourceExhausted, &controlStatusError{statusCode: resp.StatusCode, targetURL: wakeURL})
+			}
 			if resp.StatusCode >= 400 {
 				return &controlStatusError{statusCode: resp.StatusCode, targetURL: wakeURL}
 			}
@@ -519,6 +545,9 @@ func (p *KubectlATEActorPlane) ResumeActor(ctx context.Context, actorID string, 
 		if err != nil {
 			if isKubectlActorNotFound(out, err) {
 				return fmt.Errorf("%w: %v", ErrActorGone, err)
+			}
+			if isKubectlResourceExhausted(out, err) {
+				return fmt.Errorf("%w: %v", ErrResourceExhausted, err)
 			}
 			return err
 		}
@@ -608,6 +637,8 @@ type ATEAPIHTTPConfig struct {
 	WakeURLTemplate string
 	HTTPClient      *http.Client
 	Breaker         *policy.CircuitBreaker
+	SuspendBreaker  *policy.CircuitBreaker
+	ResumeBreaker   *policy.CircuitBreaker
 	ControlHelper   controlHTTPHelper
 }
 
@@ -619,7 +650,8 @@ type ATEAPIHTTPActorPlane struct {
 	tokenFile       string
 	wakeURLTemplate string
 	httpClient      *http.Client
-	breaker         *policy.CircuitBreaker
+	suspendBreaker  *policy.CircuitBreaker
+	resumeBreaker   *policy.CircuitBreaker
 	ctrl            controlHTTPHelper
 }
 
@@ -655,13 +687,22 @@ func NewATEAPIHTTPActorPlane(cfg ATEAPIHTTPConfig) (*ATEAPIHTTPActorPlane, error
 	if tokenFile == "" {
 		tokenFile = strings.TrimSpace(os.Getenv("ATE_TOKEN_FILE"))
 	}
+	suspendBreaker := cfg.SuspendBreaker
+	if suspendBreaker == nil {
+		suspendBreaker = cfg.Breaker
+	}
+	resumeBreaker := cfg.ResumeBreaker
+	if resumeBreaker == nil {
+		resumeBreaker = cfg.Breaker
+	}
 	return &ATEAPIHTTPActorPlane{
 		baseURL:         baseURL,
 		atespace:        atespace,
 		tokenFile:       tokenFile,
 		wakeURLTemplate: wakeTpl,
 		httpClient:      client,
-		breaker:         cfg.Breaker,
+		suspendBreaker:  suspendBreaker,
+		resumeBreaker:   resumeBreaker,
 		ctrl:            ctrl,
 	}, nil
 }
@@ -697,7 +738,7 @@ func (p *ATEAPIHTTPActorPlane) SuspendActor(ctx context.Context, actorID string,
 		return err
 	}
 	target := fmt.Sprintf("%s/v1/atespaces/%s/actors/%s/suspend", p.baseURL, url.PathEscape(as), url.PathEscape(name))
-	return p.ctrl.postJSON(ctx, p.breaker, target, payload, hdrs)
+	return p.ctrl.postJSON(ctx, p.suspendBreaker, target, payload, hdrs)
 }
 
 func (p *ATEAPIHTTPActorPlane) ResumeActor(ctx context.Context, actorID string, req protocol.ActorActionRequest) error {
@@ -708,7 +749,7 @@ func (p *ATEAPIHTTPActorPlane) ResumeActor(ctx context.Context, actorID string, 
 	if p.wakeURLTemplate != "" {
 		// Never forward the ATE API bearer token to a separate wake-URL host.
 		wakeURL := formatWakeURL(p.wakeURLTemplate, as, name)
-		return p.ctrl.getStatus(ctx, p.breaker, wakeURL, map[string]string{"x-atespace": as})
+		return p.ctrl.getStatus(ctx, p.resumeBreaker, wakeURL, map[string]string{"x-atespace": as})
 	}
 	hdrs, err := p.authHeaders(as)
 	if err != nil {
@@ -719,7 +760,7 @@ func (p *ATEAPIHTTPActorPlane) ResumeActor(ctx context.Context, actorID string, 
 		return err
 	}
 	target := fmt.Sprintf("%s/v1/atespaces/%s/actors/%s/resume", p.baseURL, url.PathEscape(as), url.PathEscape(name))
-	return p.ctrl.postJSON(ctx, p.breaker, target, payload, hdrs)
+	return p.ctrl.postJSON(ctx, p.resumeBreaker, target, payload, hdrs)
 }
 
 func (p *ATEAPIHTTPActorPlane) SubmitTool(context.Context, []byte, http.Header, string, string) (UpstreamResponse, error) {
