@@ -7,7 +7,7 @@ ARG TARGETOS=linux
 ARG TARGETARCH=amd64
 WORKDIR /src
 
-COPY go.mod ./
+COPY go.mod go.sum ./
 COPY cmd/ ./cmd/
 COPY pkg/ ./pkg/
 

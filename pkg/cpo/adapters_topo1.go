@@ -1,6 +1,7 @@
 package cpo
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -146,23 +148,18 @@ func (p *DirectSyncInferencePlane) PreRequest(ctx context.Context, input PreRequ
 	return out, nil
 }
 
-// InvokeSync forwards POST /v1/chat/completions or /v1/responses directly to
-// the configured upstream vLLM / llm-d-router URL.
-func (p *DirectSyncInferencePlane) InvokeSync(
+func (p *DirectSyncInferencePlane) buildSyncRequest(
 	ctx context.Context,
 	reqURI string,
 	body []byte,
 	inHeaders http.Header,
 	extraHeaders map[string]string,
 	sessionID, actorID string,
-) (UpstreamResponse, error) {
-	p.inFlight.Add(1)
-	defer p.inFlight.Add(-1)
-
+) (*http.Request, error) {
 	targetURL := p.upstreamURL + reqURI
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(body))
 	if err != nil {
-		return UpstreamResponse{}, err
+		return nil, err
 	}
 	for k, vals := range inHeaders {
 		if strings.EqualFold(k, "Host") ||
@@ -190,6 +187,26 @@ func (p *DirectSyncInferencePlane) InvokeSync(
 	if req.Header.Get("Content-Type") == "" {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	return req, nil
+}
+
+// InvokeSync forwards POST /v1/chat/completions or /v1/responses directly to
+// the configured upstream vLLM / llm-d-router URL.
+func (p *DirectSyncInferencePlane) InvokeSync(
+	ctx context.Context,
+	reqURI string,
+	body []byte,
+	inHeaders http.Header,
+	extraHeaders map[string]string,
+	sessionID, actorID string,
+) (UpstreamResponse, error) {
+	p.inFlight.Add(1)
+	defer p.inFlight.Add(-1)
+
+	req, err := p.buildSyncRequest(ctx, reqURI, body, inHeaders, extraHeaders, sessionID, actorID)
+	if err != nil {
+		return UpstreamResponse{}, err
+	}
 
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
@@ -211,13 +228,491 @@ func (p *DirectSyncInferencePlane) InvokeSync(
 	}, nil
 }
 
+// InvokeSyncStream forwards POST /v1/chat/completions or /v1/responses to the
+// upstream LLM server, teeing SSE responses verbatim into an in-memory buffer
+// (bounded by maxBodyBytes) while scanning each SSE frame incrementally for
+// the first tool_calls delta or Responses API function_call item. Non-SSE
+// responses fall back cleanly to bounded reads.
+func (p *DirectSyncInferencePlane) InvokeSyncStream(
+	ctx context.Context,
+	reqURI string,
+	body []byte,
+	inHeaders http.Header,
+	extraHeaders map[string]string,
+	sessionID, actorID string,
+	onFrame1 func(Frame1ToolCallInfo),
+) (UpstreamResponse, error) {
+	p.inFlight.Add(1)
+	defer p.inFlight.Add(-1)
+
+	req, err := p.buildSyncRequest(ctx, reqURI, body, inHeaders, extraHeaders, sessionID, actorID)
+	if err != nil {
+		return UpstreamResponse{}, err
+	}
+
+	resp, err := p.httpClient.Do(req)
+	if err != nil {
+		return UpstreamResponse{}, err
+	}
+	defer resp.Body.Close()
+
+	ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
+	if resp.StatusCode >= 400 || !strings.HasPrefix(ct, "text/event-stream") {
+		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, p.maxBodyBytes+1))
+		if readErr != nil {
+			return UpstreamResponse{StatusCode: resp.StatusCode, Headers: resp.Header.Clone()}, readErr
+		}
+		if int64(len(respBody)) > p.maxBodyBytes {
+			return UpstreamResponse{StatusCode: http.StatusBadGateway}, protocol.ErrBodyTooLarge
+		}
+		return UpstreamResponse{
+			StatusCode: resp.StatusCode,
+			Headers:    resp.Header.Clone(),
+			Body:       respBody,
+		}, nil
+	}
+
+	var buf bytes.Buffer
+	limited := io.LimitReader(resp.Body, p.maxBodyBytes+1)
+	tee := io.TeeReader(limited, &buf)
+	br := bufio.NewReaderSize(tee, 4096)
+
+	frame1Fired := false
+	var acc sseEventAccumulator
+	for {
+		line, readErr := br.ReadString('\n')
+		if int64(buf.Len()) > p.maxBodyBytes {
+			return UpstreamResponse{StatusCode: http.StatusBadGateway}, protocol.ErrBodyTooLarge
+		}
+		if len(line) > 0 && !frame1Fired && onFrame1 != nil {
+			if ev, data, ok := acc.feedLine(line); ok {
+				if info, detected := detectSSEFrame1ToolCall(ev, data); detected {
+					frame1Fired = true
+					onFrame1(info)
+				}
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				if !frame1Fired && onFrame1 != nil {
+					if ev, data, ok := acc.flush(); ok {
+						if info, detected := detectSSEFrame1ToolCall(ev, data); detected {
+							frame1Fired = true
+							onFrame1(info)
+						}
+					}
+				}
+				break
+			}
+			return UpstreamResponse{StatusCode: resp.StatusCode, Headers: resp.Header.Clone()}, readErr
+		}
+	}
+
+	return UpstreamResponse{
+		StatusCode: resp.StatusCode,
+		Headers:    resp.Header.Clone(),
+		Body:       buf.Bytes(),
+	}, nil
+}
+
+// sseEventAccumulator buffers multi-line SSE `data:` fields and dispatches a
+// complete event payload on blank-line boundaries or EOF per the SSE spec.
+type sseEventAccumulator struct {
+	eventType string
+	dataLines []string
+}
+
+func (a *sseEventAccumulator) feedLine(rawLine string) (eventType string, data []byte, ready bool) {
+	line := strings.TrimRight(rawLine, "\r\n")
+	switch {
+	case line == "":
+		return a.flush()
+	case strings.HasPrefix(line, ":"):
+		return "", nil, false
+	case strings.HasPrefix(line, "event:"):
+		a.eventType = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+		return "", nil, false
+	case strings.HasPrefix(line, "data:"):
+		val := strings.TrimPrefix(line, "data:")
+		val = strings.TrimPrefix(val, " ")
+		a.dataLines = append(a.dataLines, val)
+		return "", nil, false
+	default:
+		return "", nil, false
+	}
+}
+
+func (a *sseEventAccumulator) flush() (eventType string, data []byte, ready bool) {
+	ev := a.eventType
+	a.eventType = ""
+	if len(a.dataLines) == 0 {
+		return "", nil, false
+	}
+	joined := strings.TrimSpace(strings.Join(a.dataLines, "\n"))
+	a.dataLines = a.dataLines[:0]
+	if joined == "" || joined == "[DONE]" {
+		return "", nil, false
+	}
+	return ev, []byte(joined), true
+}
+
+func forEachSSEEvent(raw []byte, fn func(eventType string, data []byte) bool) {
+	var acc sseEventAccumulator
+	for _, rawLine := range bytes.Split(raw, []byte("\n")) {
+		if ev, data, ok := acc.feedLine(string(rawLine)); ok {
+			if !fn(ev, data) {
+				return
+			}
+		}
+	}
+	if ev, data, ok := acc.flush(); ok {
+		fn(ev, data)
+	}
+}
+
+// reconstructJSONFromSSE converts an OpenAI Chat Completions or Responses API
+// SSE payload into a compact OpenAI-compatible JSON completion object suitable
+// for router-plugin /v1/predict/tool inspection.
+func reconstructJSONFromSSE(raw []byte) ([]byte, bool) {
+	type chatToolCallAcc struct {
+		id   string
+		typ  string
+		name strings.Builder
+		args strings.Builder
+	}
+	type respItemAcc struct {
+		id     string
+		callID string
+		name   string
+		args   strings.Builder
+	}
+
+	var (
+		completedResponse []byte
+		respItems         = make(map[string]*respItemAcc)
+		respOrder         []string
+
+		sawChatChunk bool
+		chatID       string
+		chatModel    string
+		chatRole     string
+		chatContent  strings.Builder
+		finishReason string
+		toolCalls    = make(map[int]*chatToolCallAcc)
+	)
+
+	forEachSSEEvent(raw, func(eventType string, data []byte) bool {
+		var frame struct {
+			ID          string          `json:"id"`
+			Model       string          `json:"model"`
+			Type        string          `json:"type"`
+			OutputIndex int             `json:"output_index"`
+			ItemID      string          `json:"item_id"`
+			Delta       json.RawMessage `json:"delta"`
+			Response    json.RawMessage `json:"response"`
+			Item        struct {
+				ID        string `json:"id"`
+				Type      string `json:"type"`
+				Name      string `json:"name"`
+				CallID    string `json:"call_id"`
+				Arguments string `json:"arguments"`
+			} `json:"item"`
+			Choices []struct {
+				FinishReason string `json:"finish_reason"`
+				Delta        struct {
+					Role      string `json:"role"`
+					Content   string `json:"content"`
+					ToolCalls []struct {
+						Index    int    `json:"index"`
+						ID       string `json:"id"`
+						Type     string `json:"type"`
+						Function struct {
+							Name      string `json:"name"`
+							Arguments string `json:"arguments"`
+						} `json:"function"`
+					} `json:"tool_calls"`
+				} `json:"delta"`
+			} `json:"choices"`
+		}
+		if err := json.Unmarshal(data, &frame); err != nil {
+			return true
+		}
+
+		if (frame.Type == "response.completed" || eventType == "response.completed") &&
+			len(bytes.TrimSpace(frame.Response)) > 0 && json.Valid(frame.Response) {
+			completedResponse = append([]byte(nil), bytes.TrimSpace(frame.Response)...)
+			return true
+		}
+
+		if (frame.Type == "response.output_item.added" || eventType == "response.output_item.added" ||
+			frame.Type == "response.output_item.done" || eventType == "response.output_item.done") &&
+			frame.Item.Type == "function_call" {
+			key := frame.Item.ID
+			if key == "" {
+				key = fmt.Sprintf("idx-%d", frame.OutputIndex)
+			}
+			item, ok := respItems[key]
+			if !ok {
+				item = &respItemAcc{id: frame.Item.ID}
+				respItems[key] = item
+				respOrder = append(respOrder, key)
+			}
+			if frame.Item.ID != "" {
+				item.id = frame.Item.ID
+			}
+			if frame.Item.CallID != "" {
+				item.callID = frame.Item.CallID
+			}
+			if frame.Item.Name != "" {
+				item.name = frame.Item.Name
+			}
+			if frame.Item.Arguments != "" {
+				item.args.Reset()
+				item.args.WriteString(frame.Item.Arguments)
+			}
+			return true
+		}
+
+		if frame.Type == "response.function_call_arguments.delta" || eventType == "response.function_call_arguments.delta" {
+			var deltaStr string
+			if json.Unmarshal(frame.Delta, &deltaStr) == nil && deltaStr != "" {
+				if item, ok := respItems[frame.ItemID]; ok {
+					item.args.WriteString(deltaStr)
+				} else if len(respOrder) > 0 {
+					respItems[respOrder[len(respOrder)-1]].args.WriteString(deltaStr)
+				}
+			}
+			return true
+		}
+
+		if len(frame.Choices) > 0 {
+			sawChatChunk = true
+			if chatID == "" && frame.ID != "" {
+				chatID = frame.ID
+			}
+			if chatModel == "" && frame.Model != "" {
+				chatModel = frame.Model
+			}
+			ch := frame.Choices[0]
+			if ch.Delta.Role != "" {
+				chatRole = ch.Delta.Role
+			}
+			if ch.Delta.Content != "" {
+				chatContent.WriteString(ch.Delta.Content)
+			}
+			if ch.FinishReason != "" {
+				finishReason = ch.FinishReason
+			}
+			for _, tc := range ch.Delta.ToolCalls {
+				idx := tc.Index
+				if idx < 0 {
+					idx = 0
+				}
+				acc, ok := toolCalls[idx]
+				if !ok {
+					acc = &chatToolCallAcc{}
+					toolCalls[idx] = acc
+				}
+				if tc.ID != "" {
+					acc.id = tc.ID
+				}
+				if tc.Type != "" {
+					acc.typ = tc.Type
+				}
+				if tc.Function.Name != "" {
+					acc.name.WriteString(tc.Function.Name)
+				}
+				if tc.Function.Arguments != "" {
+					acc.args.WriteString(tc.Function.Arguments)
+				}
+			}
+		}
+		return true
+	})
+
+	if len(completedResponse) > 0 {
+		return completedResponse, true
+	}
+
+	if len(respOrder) > 0 {
+		type outItem struct {
+			ID        string `json:"id,omitempty"`
+			Type      string `json:"type"`
+			Name      string `json:"name,omitempty"`
+			CallID    string `json:"call_id,omitempty"`
+			Arguments string `json:"arguments,omitempty"`
+		}
+		items := make([]outItem, 0, len(respOrder))
+		for _, k := range respOrder {
+			it := respItems[k]
+			items = append(items, outItem{
+				ID:        it.id,
+				Type:      "function_call",
+				Name:      it.name,
+				CallID:    it.callID,
+				Arguments: it.args.String(),
+			})
+		}
+		out, err := json.Marshal(struct {
+			Object string    `json:"object"`
+			Output []outItem `json:"output"`
+		}{
+			Object: "response",
+			Output: items,
+		})
+		if err != nil {
+			return nil, false
+		}
+		return out, true
+	}
+
+	if !sawChatChunk {
+		return nil, false
+	}
+
+	type chatFunc struct {
+		Name      string `json:"name,omitempty"`
+		Arguments string `json:"arguments,omitempty"`
+	}
+	type chatToolCall struct {
+		ID       string   `json:"id,omitempty"`
+		Type     string   `json:"type,omitempty"`
+		Function chatFunc `json:"function"`
+	}
+	type chatMessage struct {
+		Role      string         `json:"role"`
+		Content   string         `json:"content,omitempty"`
+		ToolCalls []chatToolCall `json:"tool_calls,omitempty"`
+	}
+	type chatChoice struct {
+		Index        int         `json:"index"`
+		Message      chatMessage `json:"message"`
+		FinishReason string      `json:"finish_reason,omitempty"`
+	}
+
+	var calls []chatToolCall
+	if len(toolCalls) > 0 {
+		indices := make([]int, 0, len(toolCalls))
+		for idx := range toolCalls {
+			indices = append(indices, idx)
+		}
+		sort.Ints(indices)
+		calls = make([]chatToolCall, 0, len(indices))
+		for _, idx := range indices {
+			acc := toolCalls[idx]
+			typ := acc.typ
+			if typ == "" {
+				typ = "function"
+			}
+			calls = append(calls, chatToolCall{
+				ID:   acc.id,
+				Type: typ,
+				Function: chatFunc{
+					Name:      acc.name.String(),
+					Arguments: acc.args.String(),
+				},
+			})
+		}
+	}
+	if chatRole == "" {
+		chatRole = "assistant"
+	}
+	if finishReason == "" && len(calls) > 0 {
+		finishReason = "tool_calls"
+	}
+	out, err := json.Marshal(struct {
+		ID      string       `json:"id,omitempty"`
+		Object  string       `json:"object"`
+		Model   string       `json:"model,omitempty"`
+		Choices []chatChoice `json:"choices"`
+	}{
+		ID:     chatID,
+		Object: "chat.completion",
+		Model:  chatModel,
+		Choices: []chatChoice{
+			{
+				Index: 0,
+				Message: chatMessage{
+					Role:      chatRole,
+					Content:   chatContent.String(),
+					ToolCalls: calls,
+				},
+				FinishReason: finishReason,
+			},
+		},
+	})
+	if err != nil {
+		return nil, false
+	}
+	return out, true
+}
+
+// detectSSEFrame1ToolCall inspects a single SSE JSON data payload for the first
+// tool call signal in either OpenAI Chat Completions (choices[].delta.tool_calls)
+// or OpenAI Responses API (response.output_item.added with item.type=function_call).
+func detectSSEFrame1ToolCall(eventType string, data []byte) (Frame1ToolCallInfo, bool) {
+	var frame struct {
+		Type string `json:"type"`
+		Item struct {
+			Type string `json:"type"`
+			Name string `json:"name"`
+		} `json:"item"`
+		Choices []struct {
+			Delta struct {
+				ToolCalls []struct {
+					Function struct {
+						Name string `json:"name"`
+					} `json:"function"`
+				} `json:"tool_calls"`
+			} `json:"delta"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(data, &frame); err != nil {
+		return Frame1ToolCallInfo{}, false
+	}
+
+	for _, ch := range frame.Choices {
+		if len(ch.Delta.ToolCalls) > 0 {
+			toolName := ""
+			for _, tc := range ch.Delta.ToolCalls {
+				if name := strings.TrimSpace(tc.Function.Name); name != "" {
+					toolName = name
+					break
+				}
+			}
+			return Frame1ToolCallInfo{ToolName: toolName, Stateful: true}, true
+		}
+	}
+
+	if (frame.Type == "response.output_item.added" || eventType == "response.output_item.added") &&
+		frame.Item.Type == "function_call" {
+		return Frame1ToolCallInfo{
+			ToolName: strings.TrimSpace(frame.Item.Name),
+			Stateful: true,
+		}, true
+	}
+
+	return Frame1ToolCallInfo{}, false
+}
+
 // ResponseComplete calls POST <router-plugin-url>/v1/predict/tool when configured.
 func (p *DirectSyncInferencePlane) ResponseComplete(ctx context.Context, _ PreRequestInput, respBody []byte) (ResponseCompleteHints, error) {
-	if p.routerPluginURL == "" || len(bytes.TrimSpace(respBody)) == 0 || !json.Valid(respBody) {
+	if p.routerPluginURL == "" || len(bytes.TrimSpace(respBody)) == 0 {
 		return ResponseCompleteHints{}, nil
 	}
+	payloadBody := respBody
+	if !json.Valid(payloadBody) {
+		if !isAlreadySSE("", payloadBody) {
+			return ResponseCompleteHints{}, nil
+		}
+		reconstructed, ok := reconstructJSONFromSSE(payloadBody)
+		if !ok || !json.Valid(reconstructed) {
+			return ResponseCompleteHints{}, nil
+		}
+		payloadBody = reconstructed
+	}
 	rawReq, err := json.Marshal(map[string]any{
-		"response_body": json.RawMessage(respBody),
+		"response_body": json.RawMessage(payloadBody),
 	})
 	if err != nil {
 		return ResponseCompleteHints{}, err
@@ -283,6 +778,8 @@ type KubectlATEConfig struct {
 	HTTPClient      *http.Client
 	RunCmd          CommandRunner
 	Breaker         *policy.CircuitBreaker
+	SuspendBreaker  *policy.CircuitBreaker
+	ResumeBreaker   *policy.CircuitBreaker
 	OnFailOpen      func()
 	Timeout         time.Duration
 }
@@ -298,7 +795,8 @@ type KubectlATEActorPlane struct {
 	wakeURLTemplate string
 	httpClient      *http.Client
 	runCmd          CommandRunner
-	breaker         *policy.CircuitBreaker
+	suspendBreaker  *policy.CircuitBreaker
+	resumeBreaker   *policy.CircuitBreaker
 	onFailOpen      func()
 	timeout         time.Duration
 }
@@ -350,6 +848,14 @@ func NewKubectlATEActorPlane(cfg KubectlATEConfig) (*KubectlATEActorPlane, error
 	if client == nil {
 		client = &http.Client{Timeout: 15 * time.Second}
 	}
+	suspendBreaker := cfg.SuspendBreaker
+	if suspendBreaker == nil {
+		suspendBreaker = cfg.Breaker
+	}
+	resumeBreaker := cfg.ResumeBreaker
+	if resumeBreaker == nil {
+		resumeBreaker = cfg.Breaker
+	}
 	return &KubectlATEActorPlane{
 		atespace:        atespace,
 		kubectlPath:     kubectlPath,
@@ -358,7 +864,8 @@ func NewKubectlATEActorPlane(cfg KubectlATEConfig) (*KubectlATEActorPlane, error
 		wakeURLTemplate: wakeTpl,
 		httpClient:      client,
 		runCmd:          runner,
-		breaker:         cfg.Breaker,
+		suspendBreaker:  suspendBreaker,
+		resumeBreaker:   resumeBreaker,
 		onFailOpen:      cfg.OnFailOpen,
 		timeout:         cfg.Timeout,
 	}, nil
@@ -397,11 +904,11 @@ func (p *KubectlATEActorPlane) ateArgs(subargs ...string) []string {
 	return args
 }
 
-func (p *KubectlATEActorPlane) runGuarded(ctx context.Context, fn func(context.Context) error) error {
+func (p *KubectlATEActorPlane) runGuarded(ctx context.Context, cb *policy.CircuitBreaker, exemptResourceExhausted bool, fn func(context.Context) error) error {
 	var gen uint64
-	if p.breaker != nil {
+	if cb != nil {
 		var allowed bool
-		allowed, gen = p.breaker.Allow()
+		allowed, gen = cb.Allow()
 		if !allowed {
 			if p.onFailOpen != nil {
 				p.onFailOpen()
@@ -417,25 +924,25 @@ func (p *KubectlATEActorPlane) runGuarded(ctx context.Context, fn func(context.C
 	}
 	err := fn(runCtx)
 	if err == nil {
-		if p.breaker != nil {
-			p.breaker.RecordSuccess(gen)
+		if cb != nil {
+			cb.RecordSuccess(gen)
 		}
 		return nil
 	}
 	if errors.Is(err, context.Canceled) && ctx.Err() != nil {
-		if p.breaker != nil {
-			p.breaker.ReleaseProbe(gen)
+		if cb != nil {
+			cb.ReleaseProbe(gen)
 		}
 		return err
 	}
-	if errors.Is(err, ErrActorGone) {
-		if p.breaker != nil {
-			p.breaker.ReleaseProbe(gen)
+	if errors.Is(err, ErrActorGone) || (exemptResourceExhausted && isResourceExhaustedError(err)) {
+		if cb != nil {
+			cb.ReleaseProbe(gen)
 		}
 		return err
 	}
-	if p.breaker != nil {
-		p.breaker.RecordFailure(gen)
+	if cb != nil {
+		cb.RecordFailure(gen)
 	}
 	if p.onFailOpen != nil {
 		p.onFailOpen()
@@ -461,17 +968,28 @@ func isKubectlActorNotFound(out []byte, err error) bool {
 	return strings.Contains(strings.ToLower(string(out)), "not found")
 }
 
+func isKubectlResourceExhausted(out []byte, err error) bool {
+	if err == nil || errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	combined := strings.ToLower(string(out) + " " + err.Error())
+	return strings.Contains(combined, "resourceexhausted") ||
+		strings.Contains(combined, "resource_exhausted") ||
+		strings.Contains(combined, "resource exhausted") ||
+		strings.Contains(combined, "too many requests")
+}
+
 // SuspendActor invokes `kubectl ate [--endpoint ...] [--token-file ...] suspend actor -a <atespace> <actorName>`.
 func (p *KubectlATEActorPlane) SuspendActor(ctx context.Context, actorID string, _ protocol.ActorActionRequest) error {
 	as, name, err := splitATEActorRef(actorID, p.atespace)
 	if err != nil {
 		return err
 	}
-	return p.runGuarded(ctx, func(runCtx context.Context) error {
+	return p.runGuarded(ctx, p.suspendBreaker, false, func(runCtx context.Context) error {
 		out, err := p.runCmd(runCtx, p.kubectlPath, p.ateArgs("suspend", "actor", "-a", as, name)...)
 		if err != nil {
 			if isKubectlActorNotFound(out, err) {
-				return fmt.Errorf("%w: %v", ErrActorGone, err)
+				return fmt.Errorf("%w: %w", ErrActorGone, err)
 			}
 			return err
 		}
@@ -486,7 +1004,7 @@ func (p *KubectlATEActorPlane) ResumeActor(ctx context.Context, actorID string, 
 	if err != nil {
 		return err
 	}
-	return p.runGuarded(ctx, func(runCtx context.Context) error {
+	return p.runGuarded(ctx, p.resumeBreaker, true, func(runCtx context.Context) error {
 		if p.wakeURLTemplate != "" {
 			wakeURL := formatWakeURL(p.wakeURLTemplate, as, name)
 			req, err := http.NewRequestWithContext(runCtx, http.MethodGet, wakeURL, nil)
@@ -503,6 +1021,9 @@ func (p *KubectlATEActorPlane) ResumeActor(ctx context.Context, actorID string, 
 			if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
 				return fmt.Errorf("%w: wake actor %q returned HTTP %d", ErrActorGone, name, resp.StatusCode)
 			}
+			if resp.StatusCode == http.StatusTooManyRequests {
+				return fmt.Errorf("%w: %w", ErrResourceExhausted, &controlStatusError{statusCode: resp.StatusCode, targetURL: wakeURL})
+			}
 			if resp.StatusCode >= 400 {
 				return &controlStatusError{statusCode: resp.StatusCode, targetURL: wakeURL}
 			}
@@ -511,7 +1032,10 @@ func (p *KubectlATEActorPlane) ResumeActor(ctx context.Context, actorID string, 
 		out, err := p.runCmd(runCtx, p.kubectlPath, p.ateArgs("resume", "actor", "-a", as, name)...)
 		if err != nil {
 			if isKubectlActorNotFound(out, err) {
-				return fmt.Errorf("%w: %v", ErrActorGone, err)
+				return fmt.Errorf("%w: %w", ErrActorGone, err)
+			}
+			if isKubectlResourceExhausted(out, err) {
+				return fmt.Errorf("%w: %w", ErrResourceExhausted, err)
 			}
 			return err
 		}
@@ -601,6 +1125,8 @@ type ATEAPIHTTPConfig struct {
 	WakeURLTemplate string
 	HTTPClient      *http.Client
 	Breaker         *policy.CircuitBreaker
+	SuspendBreaker  *policy.CircuitBreaker
+	ResumeBreaker   *policy.CircuitBreaker
 	ControlHelper   controlHTTPHelper
 }
 
@@ -612,7 +1138,8 @@ type ATEAPIHTTPActorPlane struct {
 	tokenFile       string
 	wakeURLTemplate string
 	httpClient      *http.Client
-	breaker         *policy.CircuitBreaker
+	suspendBreaker  *policy.CircuitBreaker
+	resumeBreaker   *policy.CircuitBreaker
 	ctrl            controlHTTPHelper
 }
 
@@ -648,13 +1175,22 @@ func NewATEAPIHTTPActorPlane(cfg ATEAPIHTTPConfig) (*ATEAPIHTTPActorPlane, error
 	if tokenFile == "" {
 		tokenFile = strings.TrimSpace(os.Getenv("ATE_TOKEN_FILE"))
 	}
+	suspendBreaker := cfg.SuspendBreaker
+	if suspendBreaker == nil {
+		suspendBreaker = cfg.Breaker
+	}
+	resumeBreaker := cfg.ResumeBreaker
+	if resumeBreaker == nil {
+		resumeBreaker = cfg.Breaker
+	}
 	return &ATEAPIHTTPActorPlane{
 		baseURL:         baseURL,
 		atespace:        atespace,
 		tokenFile:       tokenFile,
 		wakeURLTemplate: wakeTpl,
 		httpClient:      client,
-		breaker:         cfg.Breaker,
+		suspendBreaker:  suspendBreaker,
+		resumeBreaker:   resumeBreaker,
 		ctrl:            ctrl,
 	}, nil
 }
@@ -690,7 +1226,7 @@ func (p *ATEAPIHTTPActorPlane) SuspendActor(ctx context.Context, actorID string,
 		return err
 	}
 	target := fmt.Sprintf("%s/v1/atespaces/%s/actors/%s/suspend", p.baseURL, url.PathEscape(as), url.PathEscape(name))
-	return p.ctrl.postJSON(ctx, p.breaker, target, payload, hdrs)
+	return p.ctrl.postJSON(ctx, p.suspendBreaker, target, payload, hdrs)
 }
 
 func (p *ATEAPIHTTPActorPlane) ResumeActor(ctx context.Context, actorID string, req protocol.ActorActionRequest) error {
@@ -701,7 +1237,7 @@ func (p *ATEAPIHTTPActorPlane) ResumeActor(ctx context.Context, actorID string, 
 	if p.wakeURLTemplate != "" {
 		// Never forward the ATE API bearer token to a separate wake-URL host.
 		wakeURL := formatWakeURL(p.wakeURLTemplate, as, name)
-		return p.ctrl.getStatus(ctx, p.breaker, wakeURL, map[string]string{"x-atespace": as})
+		return p.ctrl.getStatus(ctx, p.resumeBreaker, wakeURL, map[string]string{"x-atespace": as})
 	}
 	hdrs, err := p.authHeaders(as)
 	if err != nil {
@@ -712,7 +1248,7 @@ func (p *ATEAPIHTTPActorPlane) ResumeActor(ctx context.Context, actorID string, 
 		return err
 	}
 	target := fmt.Sprintf("%s/v1/atespaces/%s/actors/%s/resume", p.baseURL, url.PathEscape(as), url.PathEscape(name))
-	return p.ctrl.postJSON(ctx, p.breaker, target, payload, hdrs)
+	return p.ctrl.postJSON(ctx, p.resumeBreaker, target, payload, hdrs)
 }
 
 func (p *ATEAPIHTTPActorPlane) SubmitTool(context.Context, []byte, http.Header, string, string) (UpstreamResponse, error) {

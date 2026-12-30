@@ -1,19 +1,19 @@
 # xplane
 
-**xplane** is a lightweight, zero-dependency Go Cross-Plane Orchestrator supporting both **Topology 2** (external harness bridging an async inference gateway and async `tool_executor`) and **Topology 1** (in-actor always-on harness fronting `vLLM` / `llm-d-router` directly with idempotent `X-Agent-Call-Id` replay, `kubectl ate` / `ateapi` actor control, and `SessionControlAPI` KV tiering) from one unified codebase.
+**xplane** is a lightweight Go Cross-Plane Orchestrator supporting both **Topology 2** (external harness bridging an async inference gateway and async `tool_executor`) and **Topology 1** (in-actor always-on harness fronting `vLLM` / `llm-d-router` directly with idempotent `X-Agent-Call-Id` replay, `kubectl ate` / `ateapi` actor control, and `SessionControlAPI` KV tiering) from one unified codebase.
 
-Agentic workloads alternate between two expensive, mutually blocking resource planes: GPU HBM holding KV cache during tool runs, and sandbox actor compute sitting idle during long LLM queue and prefill waits. **xplane** coordinates both planes through pluggable inference (`SyncInferencePlane`, `AsyncInferencePlane`), actor (`ActorPlane`), and KV (`KVPlane`) interfaces sharing 100% of `pkg/protocol` and `pkg/policy`.
+Agentic workloads alternate between two expensive, mutually blocking resource planes: GPU HBM holding KV cache during tool runs, and sandbox actor compute sitting idle during long LLM queue and prefill waits. **xplane** coordinates both planes through pluggable inference (`SyncInferencePlane` with optional `StreamingInferencePlane` for SSE Frame-1, `AsyncInferencePlane`), actor (`ActorPlane`), and KV (`KVPlane`) interfaces sharing 100% of `pkg/protocol` and `pkg/policy`.
 
 ## Why xplane
 
 - **Composable planes**: Combine inference endpoints (`--infer-url`, `--sync-infer-url`, or both), actor, KV, and policy flags independently. Two common examples:
   - **Topology 2 (default)**: `--infer-url`, `--actor-backend=tool-executor`, `--kv-backend=kv-api`. Uses HTTP `202` wait headers and Frame-1 (`O2`) callbacks.
-  - **Topology 1 (in-actor)**: `--sync-infer-url`, `--actor-backend=kubectl-ate` (or `ateapi-http`), `--kv-backend=session-control`, `--in-actor-replay=true`. Detaches long LLM waits to suspend actors, replays settled responses from a bounded cache, and reads `--router-plugin-url` or response-header hints.
+  - **Topology 1 (in-actor)**: `--sync-infer-url`, `--actor-backend=kubectl-ate` (or `ateapi-http`, `ateapi-grpc`), `--kv-backend=session-control`, `--in-actor-replay=true`. Detaches long LLM waits to suspend actors, replays settled responses from a bounded cache, and reads `--router-plugin-url`, response-header hints, or `--unconditional-suspend=true`.
 - **Reclaims idle compute and GPU HBM without coupling planes**: Suspends actors during long LLM waits (`O1`), overlaps actor restore via Frame-1 (`O2`), `open-loop-timer`, or `demand-wake`, skips actor pre-warming when Frame-1 marks a tool stateless (`O3`), offloads KV cache during long tool executions (`O4`), sweeps idle sessions (`O5`), and prefetches KV cache on reopen (`O6`).
 - **Live admin controls and real-time SSE decision feed**: Toggle `O1`-`O6`, `--in-actor-replay`, prewarm modes, and thresholds atomically at runtime via `GET`/`POST /v1alpha/config` and stream cross-plane decisions over `GET /v1alpha/events` (`text/event-stream`) with non-blocking slow-subscriber protection.
 - **Advisory and fail-open by design**: Independent generation-guarded circuit breakers isolate control-plane `5xx` and transport failures so live data-plane traffic never stalls.
 - **Zero-trust boundaries and bounded memory**: Separated data (`--addr`) and admin (`--admin-addr`) listeners, per-request cryptographic callback tokens, dial-time anti-SSRF callback policies, DNS-1123 atespace allowlists, capped sessions (`--max-sessions`), bounded replay cache (`--replay-max-entries`, `--replay-ttl`), idle session GC, and fixed-capacity ring-buffer metrics.
-- **Stdlib-only Go binary**: Zero third-party dependencies, multi-arch distroless container build, and fast `-race` test suite.
+- **Minimal-dependency Go binary**: Only two direct dependencies (`google.golang.org/grpc` and `google.golang.org/protobuf` for `ateapi-grpc`), multi-arch distroless container build, and fast `-race` test suite.
 
 ## Inference APIs
 
@@ -47,7 +47,7 @@ flowchart LR
 
 `xplane` never probes endpoints or retries a request on the alternate endpoint. With `--infer-url` only, both client APIs share one background submission path and differ only in result delivery.
 
-For sync clients, `xplane` buffers the full response on either endpoint, even with `stream: true`. Set `--in-actor-replay=true` to enable `X-Agent-Call-Id` replay on either sync path. See [Architecture & Wire Contracts](docs/architecture.md#composable-inference-routing-and-paired-defaults) for paired control-plane defaults.
+For sync clients, `xplane` still buffers the full response before writing it. On `--sync-infer-url`, `stream: true` preserves upstream SSE verbatim (`direct-sync-sse`) and scans frames incrementally for Frame-1 tool calls via `StreamingInferencePlane`; non-SSE JSON replies wrap as `direct-sync-buffered-sse`. On bridged `--infer-url`, `stream: true` rewrites upstream to non-streaming and returns `sync-to-async-buffered-sse`. Set `--in-actor-replay=true` to enable `X-Agent-Call-Id` replay on either sync path. See [Architecture & Wire Contracts](docs/architecture.md#composable-inference-routing-and-paired-defaults) for paired control-plane defaults.
 
 ## Architecture
 

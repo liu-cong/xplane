@@ -104,6 +104,10 @@ type Config struct {
 	Atespace          string
 	ATEEndpoint       string
 	ATETokenFile      string
+	ATECAFile         string
+	ATEClientCertFile string
+	ATEClientKeyFile  string
+	ATEServerName     string
 	WakeURLTemplate   string
 	KubectlPath       string
 	CommandRunner     CommandRunner
@@ -165,7 +169,11 @@ type Metrics struct {
 	HopSamplesTotal          int64                         `json:"hop_samples_total"`
 	HopRingCapacity          int                           `json:"hop_ring_capacity"`
 	InferBreaker             policy.CircuitBreakerSnapshot `json:"infer_breaker"`
-	ToolBreaker              policy.CircuitBreakerSnapshot `json:"tool_breaker"`
+	SuspendBreaker           policy.CircuitBreakerSnapshot `json:"suspend_breaker"`
+	ResumeBreaker            policy.CircuitBreakerSnapshot `json:"resume_breaker"`
+	// ToolBreaker mirrors SuspendBreaker for backwards compatibility with
+	// callers and dashboards predating the suspend/resume breaker split.
+	ToolBreaker policy.CircuitBreakerSnapshot `json:"tool_breaker"`
 }
 
 type syncRoute struct {
@@ -186,10 +194,11 @@ type inferRoute struct {
 }
 
 type frame1Route struct {
-	token     string
-	origURL   string
-	sessionID string
-	createdAt time.Time
+	token       string
+	origURL     string
+	sessionID   string
+	activeEpoch *atomic.Uint64
+	createdAt   time.Time
 }
 
 type toolRoute struct {
@@ -220,6 +229,17 @@ func isActorGoneError(err error) bool {
 	var se *controlStatusError
 	if errors.As(err, &se) {
 		return se.statusCode == http.StatusNotFound || se.statusCode == http.StatusGone
+	}
+	return false
+}
+
+func isResourceExhaustedError(err error) bool {
+	if errors.Is(err, ErrResourceExhausted) {
+		return true
+	}
+	var se *controlStatusError
+	if errors.As(err, &se) {
+		return se.statusCode == http.StatusTooManyRequests
 	}
 	return false
 }
@@ -322,7 +342,8 @@ type CrossPlaneOrchestrator struct {
 	allowlist           *protocol.AtespaceAllowlist
 	engine              *policy.Engine
 	inferBreaker        *policy.CircuitBreaker
-	toolBreaker         *policy.CircuitBreaker
+	suspendBreaker      *policy.CircuitBreaker
+	resumeBreaker       *policy.CircuitBreaker
 	callbackTTL         time.Duration
 	reconcileInterval   time.Duration
 	controlTimeout      time.Duration
@@ -557,7 +578,12 @@ func New(cfg Config) (*CrossPlaneOrchestrator, error) {
 		Cooldown:         cfg.BreakerCooldown,
 		Now:              nowFn,
 	})
-	toolBreaker := policy.NewCircuitBreaker(policy.CircuitBreakerConfig{
+	suspendBreaker := policy.NewCircuitBreaker(policy.CircuitBreakerConfig{
+		FailureThreshold: cfg.BreakerThreshold,
+		Cooldown:         cfg.BreakerCooldown,
+		Now:              nowFn,
+	})
+	resumeBreaker := policy.NewCircuitBreaker(policy.CircuitBreakerConfig{
 		FailureThreshold: cfg.BreakerThreshold,
 		Cooldown:         cfg.BreakerCooldown,
 		Now:              nowFn,
@@ -577,7 +603,8 @@ func New(cfg Config) (*CrossPlaneOrchestrator, error) {
 		allowlist:         cfg.Allowlist,
 		engine:            eng,
 		inferBreaker:      inferBreaker,
-		toolBreaker:       toolBreaker,
+		suspendBreaker:    suspendBreaker,
+		resumeBreaker:     resumeBreaker,
 		callbackTTL:       cfg.CallbackTTL,
 		reconcileInterval: cfg.ReconcileInterval,
 		controlTimeout:    cfg.ControlTimeout,
@@ -616,6 +643,11 @@ func New(cfg Config) (*CrossPlaneOrchestrator, error) {
 	}
 
 	if err := o.initPlanes(cfg, syncHTTPClient, ctrlHelper); err != nil {
+		if cfg.ActorPlane == nil {
+			if closer, ok := o.actorPlane.(io.Closer); ok {
+				_ = closer.Close()
+			}
+		}
 		cancel()
 		eng.Close()
 		return nil, err
@@ -695,7 +727,7 @@ func (o *CrossPlaneOrchestrator) initPlanes(cfg Config, syncHTTPClient *http.Cli
 	} else {
 		switch o.actorBackend {
 		case ActorBackendToolExecutor:
-			p, err := NewHTTPToolExecutorActorPlane(cfg.ToolExecutorURL, o.httpClient, o.maxBodyBytes, o.toolBreaker, ctrl)
+			p, err := NewHTTPToolExecutorActorPlane(cfg.ToolExecutorURL, o.httpClient, o.maxBodyBytes, o.suspendBreaker, o.resumeBreaker, ctrl)
 			if err != nil {
 				return err
 			}
@@ -709,7 +741,8 @@ func (o *CrossPlaneOrchestrator) initPlanes(cfg Config, syncHTTPClient *http.Cli
 				WakeURLTemplate: cfg.WakeURLTemplate,
 				HTTPClient:      o.controlClient,
 				RunCmd:          cfg.CommandRunner,
-				Breaker:         o.toolBreaker,
+				SuspendBreaker:  o.suspendBreaker,
+				ResumeBreaker:   o.resumeBreaker,
 				OnFailOpen:      ctrl.onFailOpen,
 				Timeout:         o.controlTimeout,
 			})
@@ -728,8 +761,30 @@ func (o *CrossPlaneOrchestrator) initPlanes(cfg Config, syncHTTPClient *http.Cli
 				TokenFile:       cfg.ATETokenFile,
 				WakeURLTemplate: cfg.WakeURLTemplate,
 				HTTPClient:      o.controlClient,
-				Breaker:         o.toolBreaker,
+				SuspendBreaker:  o.suspendBreaker,
+				ResumeBreaker:   o.resumeBreaker,
 				ControlHelper:   ctrl,
+			})
+			if err != nil {
+				return err
+			}
+			o.actorPlane = p
+		case ActorBackendATEAPIGRPC:
+			p, err := NewATEAPIGRPCActorPlane(ATEAPIGRPCConfig{
+				Endpoint:        cfg.ATEEndpoint,
+				Atespace:        cfg.Atespace,
+				CAFile:          cfg.ATECAFile,
+				ClientCertFile:  cfg.ATEClientCertFile,
+				ClientKeyFile:   cfg.ATEClientKeyFile,
+				ServerName:      cfg.ATEServerName,
+				TokenFile:       cfg.ATETokenFile,
+				WakeURLTemplate: cfg.WakeURLTemplate,
+				HTTPClient:      o.controlClient,
+				SuspendBreaker:  o.suspendBreaker,
+				ResumeBreaker:   o.resumeBreaker,
+				ControlHelper:   ctrl,
+				OnFailOpen:      ctrl.onFailOpen,
+				Timeout:         o.controlTimeout,
 			})
 			if err != nil {
 				return err
@@ -890,6 +945,9 @@ func (o *CrossPlaneOrchestrator) Close() {
 	o.routeMu.Unlock()
 
 	o.bgWG.Wait()
+	if closer, ok := o.actorPlane.(io.Closer); ok {
+		_ = closer.Close()
+	}
 }
 
 // Metrics returns a point-in-time snapshot of orchestrator metrics.
@@ -929,7 +987,9 @@ func (o *CrossPlaneOrchestrator) Metrics() Metrics {
 		HopSamplesTotal:          total,
 		HopRingCapacity:          capRing,
 		InferBreaker:             o.inferBreaker.Snapshot(),
-		ToolBreaker:              o.toolBreaker.Snapshot(),
+		SuspendBreaker:           o.suspendBreaker.Snapshot(),
+		ResumeBreaker:            o.resumeBreaker.Snapshot(),
+		ToolBreaker:              o.suspendBreaker.Snapshot(),
 	}
 }
 
@@ -1156,11 +1216,13 @@ func (o *CrossPlaneOrchestrator) serveAdmin(w http.ResponseWriter, r *http.Reque
 
 func (o *CrossPlaneOrchestrator) handleHealthz(w http.ResponseWriter) {
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":            true,
-		"draining":      o.draining.Load(),
-		"uptime_s":      round2(o.now().Sub(o.startedAt).Seconds()),
-		"infer_breaker": o.inferBreaker.State(),
-		"tool_breaker":  o.toolBreaker.State(),
+		"ok":              true,
+		"draining":        o.draining.Load(),
+		"uptime_s":        round2(o.now().Sub(o.startedAt).Seconds()),
+		"infer_breaker":   o.inferBreaker.State(),
+		"suspend_breaker": o.suspendBreaker.State(),
+		"resume_breaker":  o.resumeBreaker.State(),
+		"tool_breaker":    o.suspendBreaker.State(),
 	})
 }
 
@@ -1173,13 +1235,16 @@ func (o *CrossPlaneOrchestrator) handleReadyz(w http.ResponseWriter) {
 		return
 	}
 	inferState := o.inferBreaker.State()
-	toolState := o.toolBreaker.State()
-	degraded := inferState == policy.CircuitOpen || toolState == policy.CircuitOpen
+	suspendState := o.suspendBreaker.State()
+	resumeState := o.resumeBreaker.State()
+	degraded := inferState == policy.CircuitOpen || suspendState == policy.CircuitOpen || resumeState == policy.CircuitOpen
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ready":         true,
-		"degraded":      degraded,
-		"infer_breaker": inferState,
-		"tool_breaker":  toolState,
+		"ready":           true,
+		"degraded":        degraded,
+		"infer_breaker":   inferState,
+		"suspend_breaker": suspendState,
+		"resume_breaker":  resumeState,
+		"tool_breaker":    suspendState,
 	})
 }
 
@@ -1558,14 +1623,18 @@ func (o *CrossPlaneOrchestrator) handleSyncInfer(w http.ResponseWriter, r *http.
 	}
 	asyncReq.ActorID = beginRes.ActorID
 
+	var activeEpoch atomic.Uint64
+	activeEpoch.Store(beginRes.Epoch)
+
 	if !beginRes.Untracked && o.engine.Flags().Frame1ToolPrewarm {
 		frame1RouteID = newRandomHex(16)
 		frame1Token := newRandomHex(16)
 		o.routeMu.Lock()
 		o.frame1Routes[frame1RouteID] = &frame1Route{
-			token:     frame1Token,
-			sessionID: asyncReq.SessionID,
-			createdAt: o.now(),
+			token:       frame1Token,
+			sessionID:   asyncReq.SessionID,
+			activeEpoch: &activeEpoch,
+			createdAt:   o.now(),
 		}
 		o.routeMu.Unlock()
 		frame1CB = selfBase + "/v1/callbacks/frame1?route_id=" + frame1RouteID + "&token=" + frame1Token
@@ -1740,7 +1809,7 @@ func (o *CrossPlaneOrchestrator) handleSyncInfer(w http.ResponseWriter, r *http.
 			o.engine.EndLLMRequest(asyncReq.SessionID, fr, func(aID string, done chan struct{}) {
 				o.executeStopGraceSuspend(asyncReq.SessionID, aID, done, asyncReq.TurnIndex)
 			})
-			o.maybeTriggerResponsePlaneB(asyncReq.SessionID, beginRes.Epoch, asyncReq.TurnIndex, resHdrs, ResponseCompleteHints{})
+			o.maybeTriggerResponsePlaneB(asyncReq.SessionID, activeEpoch.Load(), asyncReq.TurnIndex, resHdrs, ResponseCompleteHints{}, res.RawBody)
 			o.triggerActorPrewarm(o.ctx, asyncReq.SessionID, true, "demand_wake_on_complete", asyncReq.TurnIndex, callID)
 		}()
 
@@ -1834,7 +1903,7 @@ func (o *CrossPlaneOrchestrator) handleSyncInfer(w http.ResponseWriter, r *http.
 		if res.KVTierAfter.Valid() {
 			o.engine.MarkKVTier(asyncReq.SessionID, res.KVTierAfter)
 		}
-		o.maybeTriggerResponsePlaneB(asyncReq.SessionID, beginRes.Epoch, asyncReq.TurnIndex, stringMapToHeader(res.Headers), ResponseCompleteHints{})
+		o.maybeTriggerResponsePlaneB(asyncReq.SessionID, activeEpoch.Load(), asyncReq.TurnIndex, stringMapToHeader(res.Headers), ResponseCompleteHints{}, res.RawBody)
 	}
 
 	httpStatus := mapAsyncStatusCode(res)
@@ -2133,6 +2202,9 @@ func inferFinishReason(res protocol.AsyncResult) string {
 	if len(res.RawBody) == 0 {
 		return ""
 	}
+	if isAlreadySSE(res.ContentType, res.RawBody) {
+		return inferFinishReasonFromSSE(res.RawBody)
+	}
 	var chat struct {
 		Choices []struct {
 			FinishReason string `json:"finish_reason"`
@@ -2157,6 +2229,53 @@ func inferFinishReason(res protocol.AsyncResult) string {
 		if len(chat.Output) > 0 {
 			return "stop"
 		}
+	}
+	return ""
+}
+
+func inferFinishReasonFromSSE(raw []byte) string {
+	lastReason := ""
+	sawToolCall := false
+	sawOutput := false
+	forEachSSEEvent(raw, func(currentEvent string, data []byte) bool {
+		if _, ok := detectSSEFrame1ToolCall(currentEvent, data); ok {
+			sawToolCall = true
+		}
+		var chunk struct {
+			Type    string `json:"type"`
+			Choices []struct {
+				FinishReason string `json:"finish_reason"`
+			} `json:"choices"`
+			Response struct {
+				Output []struct {
+					Type string `json:"type"`
+				} `json:"output"`
+			} `json:"response"`
+		}
+		if json.Unmarshal(data, &chunk) != nil {
+			return true
+		}
+		if len(chunk.Choices) > 0 && chunk.Choices[0].FinishReason != "" {
+			lastReason = chunk.Choices[0].FinishReason
+		}
+		if chunk.Type == "response.completed" || currentEvent == "response.completed" {
+			for _, item := range chunk.Response.Output {
+				sawOutput = true
+				if item.Type == "function_call" {
+					sawToolCall = true
+				}
+			}
+		}
+		return true
+	})
+	if lastReason != "" {
+		return lastReason
+	}
+	if sawToolCall {
+		return "tool_calls"
+	}
+	if sawOutput {
+		return "stop"
 	}
 	return ""
 }
@@ -2606,11 +2725,15 @@ func (o *CrossPlaneOrchestrator) handleFrame1Callback(w http.ResponseWriter, r *
 	}
 	sessionID := rt.sessionID
 	origURL := rt.origURL
+	activeEpoch := rt.activeEpoch
 	delete(o.frame1Routes, routeID)
 	o.routeMu.Unlock()
 
 	// Always resolve session and actor from server-side state; ignore body actor_id.
 	dec := o.engine.OnFrame1ToolCall(sessionID, notif.Stateful)
+	if activeEpoch != nil && dec.Epoch > 0 {
+		activeEpoch.Store(dec.Epoch)
+	}
 	if dec.SkippedStateless {
 		o.statelessPrewarmsSkipped.Add(1)
 	} else if dec.ShouldPrewarm {

@@ -49,6 +49,10 @@ type OptimizationFlags struct {
 	// X-Agent-Call-Id is absent), in-actor-agent actors are never suspended
 	// mid-LLM wait.
 	InActorReplay bool `json:"in_actor_replay"`
+	// UnconditionalSuspend enables predictor-free Topology 1 operation: actors
+	// are suspended on LLM inference even without X-LLM-Wait-Estimate-Ms headers
+	// and KV offload is driven purely by observed tool_calls presence.
+	UnconditionalSuspend bool `json:"unconditional_suspend,omitempty"`
 	// PrewarmMode selects how suspended actors are woken: frame1 (default),
 	// open-loop-timer, or demand-wake.
 	PrewarmMode protocol.PrewarmMode `json:"prewarm_mode,omitempty"`
@@ -177,6 +181,15 @@ func (f OptimizationFlags) EffectiveSuspendThresholdMs() float64 {
 		return f.SuspendThresholdMs
 	}
 	return protocol.DefaultSuspendThresholdMs
+}
+
+// IsPredictorFree reports whether xplane is configured to drive actor suspend
+// and tool-call KV offload without a latency predictor proxy (either via
+// UnconditionalSuspend or an explicit 0ms threshold).
+func (f OptimizationFlags) IsPredictorFree() bool {
+	return f.UnconditionalSuspend ||
+		f.EffectiveSuspendThresholdMs() == 0 ||
+		f.EffectiveKVOffloadThresholdMs() == 0
 }
 
 // EffectiveKVOffloadThresholdMs returns the active KV offload threshold in ms.
@@ -462,7 +475,9 @@ type SuspendDecision struct {
 type PrewarmDecision struct {
 	ShouldPrewarm    bool
 	ActorID          string
+	Epoch            uint64
 	WaitSuspend      chan struct{}
+	WaitPrewarm      chan struct{}
 	Done             chan struct{}
 	SkippedStateless bool
 	SkippedRole      bool
@@ -861,7 +876,7 @@ func (e *Engine) OnLLMAcceptedWithCallID(sessionID string, admittedEpoch uint64,
 	if e.closed || !e.flags.ActorSuspendOnLLMWait {
 		return SuspendDecision{}
 	}
-	if waitEstMs < e.flags.EffectiveSuspendThresholdMs() {
+	if !e.flags.UnconditionalSuspend && waitEstMs < e.flags.EffectiveSuspendThresholdMs() {
 		return SuspendDecision{}
 	}
 	s, ok := e.sessions[sessionID]
@@ -948,16 +963,16 @@ func (e *Engine) OnFrame1ToolCall(sessionID string, stateful bool) PrewarmDecisi
 
 	if s.actorRole == protocol.ActorRoleInActorAgent {
 		if !s.replaySuspendActive {
-			return PrewarmDecision{SkippedRole: true}
+			return PrewarmDecision{Epoch: s.epoch, SkippedRole: true}
 		}
 	} else if s.actorRole != protocol.ActorRoleToolExecutor {
-		return PrewarmDecision{SkippedRole: true}
+		return PrewarmDecision{Epoch: s.epoch, SkippedRole: true}
 	}
 	if s.prewarmDone != nil {
-		return PrewarmDecision{}
+		return PrewarmDecision{Epoch: s.epoch}
 	}
 	if s.actorState == protocol.ActorStateRunning && s.suspendDone == nil {
-		return PrewarmDecision{}
+		return PrewarmDecision{Epoch: s.epoch}
 	}
 
 	done := make(chan struct{})
@@ -969,6 +984,7 @@ func (e *Engine) OnFrame1ToolCall(sessionID string, stateful bool) PrewarmDecisi
 	return PrewarmDecision{
 		ShouldPrewarm: true,
 		ActorID:       s.actorID,
+		Epoch:         s.epoch,
 		WaitSuspend:   waitSuspend,
 		Done:          done,
 	}
@@ -1000,7 +1016,7 @@ func (e *Engine) ClaimActorPrewarm(sessionID string, hasCallID bool) PrewarmDeci
 		return PrewarmDecision{SkippedRole: true}
 	}
 	if s.prewarmDone != nil {
-		return PrewarmDecision{}
+		return PrewarmDecision{WaitPrewarm: s.prewarmDone}
 	}
 	if s.actorState == protocol.ActorStateRunning && s.suspendDone == nil {
 		return PrewarmDecision{}
@@ -1229,6 +1245,32 @@ func (e *Engine) OnResponseToolWait(sessionID string, completedEpoch uint64, wai
 		SchedulePrefetch: schedulePrefetch,
 		PrefetchLeadMs:   leadMs,
 		WatchdogWaitMs:   e.flags.EffectiveKVPrefetchWatchdogWaitMs(),
+	}
+}
+
+// OnResponseObservedToolCalls evaluates predictor-free O4 KV offload driven
+// purely from observed tool_calls presence in the LLM response without any
+// latency predictor headers. It enforces the same epoch and inFlightLLM guards
+// as OnResponseToolWait and offloads to DRAM without fabricating a synthetic
+// prefetch timer (the next LLM turn prefetches KV back to HBM on arrival).
+func (e *Engine) OnResponseObservedToolCalls(sessionID string, completedEpoch uint64) KVOffloadDecision {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if e.closed || !e.flags.KVOffloadOnToolWait {
+		return KVOffloadDecision{}
+	}
+	s, ok := e.sessions[sessionID]
+	if !ok || s.state.IsTerminal() || s.inFlightLLM > 0 {
+		return KVOffloadDecision{}
+	}
+	if completedEpoch > 0 && s.epoch != completedEpoch {
+		return KVOffloadDecision{}
+	}
+	return KVOffloadDecision{
+		ShouldOffload:    true,
+		TargetTier:       protocol.KVTierDRAM,
+		SchedulePrefetch: false,
 	}
 }
 

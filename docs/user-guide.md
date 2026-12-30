@@ -41,10 +41,10 @@ Use Mode C on Kubernetes clusters running an HTTP Inference Gateway / Async Adap
 Use Mode D when the agent harness runs inside the sandbox actor itself (for example Hermes or OpenCode in Agent Substrate) and calls `vLLM` or `llm-d-router` synchronously without an external `tool_executor` or async queue gateway.
 
 1. Start `xplane` with `--sync-infer-url=<vllm-or-router-url>`, `--kv-backend=session-control`, `--atespaces=<your-atespace>`, and `--in-actor-replay=true`. Omit `--infer-url` to run direct-only.
-2. Select an actor backend: `--actor-backend=ateapi-http` for distroless containers, or `--actor-backend=kubectl-ate` (with optional `--kubectl-path`) for local dev or images bundling `kubectl`.
-3. Choose a prewarm strategy via `--prewarm-mode=open-loop-timer` (`--prewarm-lead-ms=400`) or `--prewarm-mode=demand-wake`.
-4. Point `--router-plugin-url` at `router-predictor-proxy` for trusted `PreRequest` (`E[T_llm_ms]`) and `ResponseComplete` (`E[T_tool_ms]` / `X-KV-Offload-Recommended`) predictions. Direct synchronous requests ignore client `X-LLM-Wait-Estimate-Ms` headers.
-5. Stamp every outbound actor LLM request with a deterministic `X-Agent-Call-Id: <session_id>:<turn>:<call>` and retry on TCP disconnect or `503` with `X-CPO-Suspended: true`. Replay cache entries are scoped by `(session_id, atespace, call_id, sha256(body))`, bounded by `--replay-max-entries` and `--replay-max-bytes`, and never negative-cache `429`, `5xx`, or client disconnects. With `stream: true` and replay enabled, `xplane` buffers completion and emits OpenAI SSE frames (`X-XPlane-Bridge-Mode: direct-sync-buffered-sse`).
+2. Select an actor backend: `--actor-backend=ateapi-grpc` (direct `substrate.ateapi.v1.Control` gRPC with reloadable CA/mTLS and projected SA tokens), `--actor-backend=ateapi-http` (HTTP bridge for distroless containers), or `--actor-backend=kubectl-ate` (with optional `--kubectl-path`) for local dev or images bundling `kubectl`.
+3. Choose a prewarm strategy via `--prewarm-mode=frame1` (direct-sync SSE Frame-1 detection via `StreamingInferencePlane`), `--prewarm-mode=open-loop-timer` (`--prewarm-lead-ms=400`), or `--prewarm-mode=demand-wake`.
+4. Point `--router-plugin-url` at `router-predictor-proxy` for trusted `PreRequest` (`E[T_llm_ms]`) and `ResponseComplete` (`E[T_tool_ms]` / `X-KV-Offload-Recommended`) predictions. Alternatively, set `--unconditional-suspend=true` to suspend actors during LLM calls and offload KV on observed `tool_calls` (or `function_call`) without a predictor. Direct synchronous requests ignore client `X-LLM-Wait-Estimate-Ms` headers.
+5. Stamp every outbound actor LLM request with a deterministic `X-Agent-Call-Id: <session_id>:<turn>:<call>` and retry on TCP disconnect or `503` with `X-CPO-Suspended: true`. Replay cache entries are scoped by `(session_id, atespace, call_id, sha256(body))`, bounded by `--replay-max-entries` and `--replay-max-bytes`, and never negative-cache `429`, `5xx`, or client disconnects. With `stream: true` on `--sync-infer-url`, `xplane` tees upstream SSE verbatim into a bounded buffer (`X-XPlane-Bridge-Mode: direct-sync-sse`) for Frame-1 wake and exact SSE replay, and wraps non-SSE JSON as `direct-sync-buffered-sse`.
 6. See [examples/in-actor-replay](../examples/in-actor-replay/README.md) for a Kubernetes manifest and runnable script.
 
 ### Paired Direct and Async Endpoints
@@ -64,18 +64,23 @@ Pass both `--sync-infer-url` and `--infer-url` when one logical inference plane 
 | `--admin-addr` | `:9090` | Isolated admin-plane HTTP listen address (`/healthz`, `/readyz`, `/v1alpha/*`). Set empty to disable. |
 | `--infer-url` | `http://127.0.0.1:8081` (only when neither inference URL is set) | Upstream async inference gateway base URL for `/v1/inference/background` and sync-to-async bridging. Omitting it with `--sync-infer-url` runs direct-only. Explicit empty or whitespace values fail startup. |
 | `--sync-infer-url` | `""` | Direct OpenAI-compatible inference base URL (`vLLM` or `llm-d-router`) for `/v1/chat/completions` and `/v1/responses`. Explicit empty or whitespace values fail startup. |
-| `--actor-backend` | `tool-executor` | Plane A actor backend: `tool-executor` (Topology 2), `kubectl-ate`, or `ateapi-http` (Topology 1). |
+| `--actor-backend` | `tool-executor` | Plane A actor backend: `tool-executor` (Topology 2), `kubectl-ate`, `ateapi-http`, or `ateapi-grpc` (Topology 1). |
 | `--kv-backend` | `kv-api` | Plane B KV backend: `kv-api` (`/v1/kv/*`, targets `--infer-url`, else `--sync-infer-url`) or `session-control` (`llm-d-router` `/v1alpha/sessions/{id}/{archive,prefetch}`). |
-| `--tool-url` | `http://127.0.0.1:8082` | Upstream async tool executor (`tool-executor`) or `ateapi` HTTP bridge base URL (not required for `--actor-backend=kubectl-ate`). |
+| `--tool-url` | `http://127.0.0.1:8082` | Upstream async tool executor (`tool-executor`) or `ateapi` HTTP bridge base URL (not required for `kubectl-ate` or `ateapi-grpc`). |
 | `--router-plugin-url` | `""` | Optional `router-predictor-proxy` base URL for direct synchronous (`--sync-infer-url`) `PreRequest` (`/v1/predict/llm`) and `ResponseComplete` (`/v1/predict/tool`) advisory calls. |
 | `--session-control-url` | `""` | `llm-d-router` `SessionControlAPI` base URL for `--kv-backend=session-control`. Defaults to `--sync-infer-url`, then `--infer-url`. |
-| `--atespace` | `default` | Default Agent Substrate atespace for `kubectl-ate`, `ateapi-http`, and `session-control` backends. |
-| `--ate-endpoint` | `""` | Optional ATE API endpoint for `kubectl-ate` or `ateapi-http` (falls back to `ATE_API_ENDPOINT`). |
-| `--ate-token-file` | `""` | Optional ATE token file (`kubectl-ate` falls back to `ATE_TOKEN_FILE` or `/var/run/ate/token` if mounted; `ateapi-http` falls back to `ATE_TOKEN_FILE`). |
+| `--atespace` | `default` | Default Agent Substrate atespace for `kubectl-ate`, `ateapi-http`, `ateapi-grpc`, and `session-control` backends. |
+| `--ate-endpoint` | `""` | ATE API endpoint (or `ATE_API_ENDPOINT`). Required for `ateapi-grpc` (must be `host:port` or a gRPC target, not an HTTP URL); optional for `kubectl-ate` and `ateapi-http`. |
+| `--ate-token-file` | `""` | Optional ATE token file (`kubectl-ate` and `ateapi-grpc` default to `ATE_TOKEN_FILE` or `/var/run/ate/token` if mounted; `ateapi-http` defaults to `ATE_TOKEN_FILE`). |
+| `--ate-ca-file` | `""` | Optional ATE API TLS CA bundle path for `ateapi-grpc` (defaults to `ATE_CA_FILE` or `/var/run/ate/ca.crt` if mounted; reloaded per TLS handshake). |
+| `--ate-client-cert-file` | `""` | Optional client certificate PEM path for mTLS with `ateapi-grpc` (defaults to `ATE_CLIENT_CERT_FILE`). |
+| `--ate-client-key-file` | `""` | Optional client private key PEM path for mTLS with `ateapi-grpc` (defaults to `ATE_CLIENT_KEY_FILE`). |
+| `--ate-server-name` | `""` | Optional TLS SNI / server name override for `ateapi-grpc` (defaults to `ATE_SERVER_NAME` or endpoint host). |
 | `--wake-url-template` | `""` | Optional HTTP GET wake URL template for `ResumeActor` (supports `%s` for actor or `%s/.../%s` for atespace + actor). |
 | `--kubectl-path` | `kubectl` | Path to the `kubectl` binary when using `--actor-backend=kubectl-ate` (local dev or custom images). |
 | `--in-actor-replay` | `false` | Enable mid-LLM actor suspension and `X-Agent-Call-Id` replay for `in-actor-agent` actors on sync endpoints (`--sync-infer-url` or bridged `--infer-url`). |
-| `--prewarm-mode` | `frame1` | Actor prewarm strategy after O1 suspend: `frame1`, `open-loop-timer`, or `demand-wake`. |
+| `--unconditional-suspend` | `false` | Predictor-free mode: suspend actors on `--sync-infer-url` LLM calls (or bridged `--infer-url` `202` responses that include `X-LLM-Wait-Estimate-Ms`) and offload KV to `DRAM` (without a prefetch timer) on observed `tool_calls` / `function_call`. |
+| `--prewarm-mode` | `frame1` | Actor prewarm strategy after O1 suspend: `frame1` (Topology 2 callback or direct-sync SSE Frame-1), `open-loop-timer`, or `demand-wake`. |
 | `--prewarm-lead-ms` | `400` | Lead time in ms before `E[T_llm_ms]` for `open-loop-timer` actor prewarm. |
 | `--replay-max-entries` | `4096` | Maximum cached/in-flight `X-Agent-Call-Id` entries in the replay store. |
 | `--replay-max-bytes` | `67108864` | Maximum total cached payload bytes (64 MiB default) retained in the replay store. |
@@ -123,11 +128,11 @@ curl -s -X POST http://127.0.0.1:9090/v1alpha/sessions/sess-1/bind \
 # Inspect live session state, refcounts, KV tier, and actor state
 curl -s http://127.0.0.1:9090/v1alpha/sessions/sess-1 | jq .
 
-# Inspect capabilities (sync_inference, async_inference, no URLs) or live-update flags and thresholds
+# Inspect capabilities (sync_inference, async_inference, no URLs) or live-update flags and thresholds (also supports unconditional_suspend)
 curl -s http://127.0.0.1:9090/v1alpha/config | jq .
 curl -s -X POST http://127.0.0.1:9090/v1alpha/config \
   -H "Content-Type: application/json" \
-  -d '{"in_actor_replay":true,"prewarm_mode":"open-loop-timer","prewarm_lead_ms":350,"suspend_threshold_ms":500}' | jq .
+  -d '{"in_actor_replay":true,"unconditional_suspend":false,"prewarm_mode":"open-loop-timer","prewarm_lead_ms":350,"suspend_threshold_ms":500}' | jq .
 
 # Stream live cross-plane decision events over SSE (with ring-buffer history replay)
 curl -N http://127.0.0.1:9090/v1alpha/events

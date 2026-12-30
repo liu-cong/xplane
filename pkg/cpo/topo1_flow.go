@@ -1,13 +1,16 @@
 package cpo
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/liu-cong/xplane/pkg/policy"
@@ -83,14 +86,10 @@ func (o *CrossPlaneOrchestrator) handleDirectSyncInfer(
 		}
 	}
 
-	// Prepare upstream payload: force non-streaming when buffering/caching for
-	// replay so ResponseComplete and replay storage work cleanly on JSON.
+	// Preserve client streaming mode in Topology 1 so DirectSyncInferencePlane
+	// can tee SSE frames for mid-decode Frame-1 actor wake and exact SSE replay,
+	// while keeping non-streaming (stream: false) payloads intact.
 	fwdBody := rawBody
-	if syncReq.Stream && replayOwned {
-		if forced, err := forceNonStreamingPayload(rawBody); err == nil {
-			fwdBody = forced
-		}
-	}
 
 	inputTok := syncReq.InputTokensTotal
 	if inputTok == 0 {
@@ -182,7 +181,38 @@ func (o *CrossPlaneOrchestrator) handleDirectSyncInfer(
 			defer stopCancel()
 			defer detachCancel()
 
-			upResp, upErr := o.syncInferPlane.InvokeSync(detachCtx, reqURI, fwdBody, reqHeaders, preHints.Headers, sessionID, resolvedActor)
+			var activeEpoch atomic.Uint64
+			activeEpoch.Store(beginRes.Epoch)
+
+			var onFrame1 func(Frame1ToolCallInfo)
+			if !beginRes.Untracked && dec.PrewarmMode == protocol.PrewarmModeFrame1 {
+				onFrame1 = func(info Frame1ToolCallInfo) {
+					f1Dec := o.engine.OnFrame1ToolCall(sessionID, info.Stateful)
+					if f1Dec.Epoch > 0 {
+						activeEpoch.Store(f1Dec.Epoch)
+					}
+					if f1Dec.SkippedStateless {
+						o.statelessPrewarmsSkipped.Add(1)
+						return
+					}
+					if !f1Dec.ShouldPrewarm {
+						return
+					}
+					o.bgWG.Add(1)
+					go func() {
+						defer o.bgWG.Done()
+						o.executePrewarmWithReason(o.ctx, sessionID, f1Dec.ActorID, info.ToolName, "topo1_sse_frame1_prewarm", syncReq.TurnIndex, callID, f1Dec.WaitSuspend, f1Dec.Done)
+					}()
+				}
+			}
+
+			var upResp UpstreamResponse
+			var upErr error
+			if streamPlane, ok := o.syncInferPlane.(StreamingInferencePlane); ok && (syncReq.Stream || dec.PrewarmMode == protocol.PrewarmModeFrame1) {
+				upResp, upErr = streamPlane.InvokeSyncStream(detachCtx, reqURI, fwdBody, reqHeaders, preHints.Headers, sessionID, resolvedActor, onFrame1)
+			} else {
+				upResp, upErr = o.syncInferPlane.InvokeSync(detachCtx, reqURI, fwdBody, reqHeaders, preHints.Headers, sessionID, resolvedActor)
+			}
 			close(upstreamDone)
 
 			ambiguousSuspend := false
@@ -220,10 +250,16 @@ func (o *CrossPlaneOrchestrator) handleDirectSyncInfer(
 				}
 			}
 
+			contentType := upResp.Headers.Get("Content-Type")
+			if contentType == "" && isAlreadySSE("", upResp.Body) {
+				contentType = "text/event-stream"
+				upResp.Headers.Set("Content-Type", contentType)
+			}
+
 			if isCacheableReplayStatus(upResp.StatusCode) {
 				_ = o.replayStore.Complete(replayKey, replay.StoredResponse{
 					StatusCode:  upResp.StatusCode,
-					ContentType: upResp.Headers.Get("Content-Type"),
+					ContentType: contentType,
 					Headers:     upResp.Headers,
 					Body:        upResp.Body,
 					CompletedAt: o.now(),
@@ -234,13 +270,13 @@ func (o *CrossPlaneOrchestrator) handleDirectSyncInfer(
 			inlineCh <- detachedOutcome{resp: upResp}
 
 			if !beginRes.Untracked {
-				finishReason := inferFinishReason(protocol.AsyncResult{RawBody: upResp.Body})
+				finishReason := inferFinishReason(protocol.AsyncResult{ContentType: contentType, RawBody: upResp.Body})
 				o.engine.EndLLMRequest(sessionID, finishReason, func(aID string, done chan struct{}) {
 					o.executeStopGraceSuspend(sessionID, aID, done, syncReq.TurnIndex)
 				})
 				// Trigger guarded O4 BEFORE waking the actor so a fast next turn
 				// cannot race with stale Plane B offload.
-				o.maybeTriggerResponsePlaneB(sessionID, beginRes.Epoch, syncReq.TurnIndex, upResp.Headers, postHints)
+				o.maybeTriggerResponsePlaneB(sessionID, activeEpoch.Load(), syncReq.TurnIndex, upResp.Headers, postHints, upResp.Body)
 				o.triggerActorPrewarm(o.ctx, sessionID, true, "demand_wake_on_complete", syncReq.TurnIndex, callID)
 				if ambiguousSuspend {
 					o.bestEffortResume(o.ctx, sessionID, dec.ActorID, "ambiguous_suspend_timeout", syncReq.TurnIndex, callID)
@@ -318,7 +354,36 @@ func (o *CrossPlaneOrchestrator) handleDirectSyncInfer(
 	}()
 
 	upstreamStart := time.Now()
-	upResp, upErr := o.syncInferPlane.InvokeSync(r.Context(), r.URL.RequestURI(), fwdBody, r.Header, preHints.Headers, sessionID, resolvedActor)
+	var activeEpoch atomic.Uint64
+	activeEpoch.Store(beginRes.Epoch)
+	var upResp UpstreamResponse
+	var upErr error
+	if streamPlane, ok := o.syncInferPlane.(StreamingInferencePlane); ok && syncReq.Stream {
+		var onFrame1 func(Frame1ToolCallInfo)
+		if bgSuspended && dec.PrewarmMode == protocol.PrewarmModeFrame1 {
+			onFrame1 = func(info Frame1ToolCallInfo) {
+				f1Dec := o.engine.OnFrame1ToolCall(sessionID, info.Stateful)
+				if f1Dec.Epoch > 0 {
+					activeEpoch.Store(f1Dec.Epoch)
+				}
+				if f1Dec.SkippedStateless {
+					o.statelessPrewarmsSkipped.Add(1)
+					return
+				}
+				if !f1Dec.ShouldPrewarm {
+					return
+				}
+				o.bgWG.Add(1)
+				go func() {
+					defer o.bgWG.Done()
+					o.executePrewarmWithReason(o.ctx, sessionID, f1Dec.ActorID, info.ToolName, "topo1_sse_frame1_prewarm", syncReq.TurnIndex, callID, f1Dec.WaitSuspend, f1Dec.Done)
+				}()
+			}
+		}
+		upResp, upErr = streamPlane.InvokeSyncStream(r.Context(), r.URL.RequestURI(), fwdBody, r.Header, preHints.Headers, sessionID, resolvedActor, onFrame1)
+	} else {
+		upResp, upErr = o.syncInferPlane.InvokeSync(r.Context(), r.URL.RequestURI(), fwdBody, r.Header, preHints.Headers, sessionID, resolvedActor)
+	}
 	upstreamDur := time.Since(upstreamStart)
 	close(upstreamDone)
 
@@ -350,7 +415,7 @@ func (o *CrossPlaneOrchestrator) handleDirectSyncInfer(
 		}
 	}
 
-	finishReason = inferFinishReason(protocol.AsyncResult{RawBody: upResp.Body})
+	finishReason = inferFinishReason(protocol.AsyncResult{ContentType: upResp.Headers.Get("Content-Type"), RawBody: upResp.Body})
 	if replayOwned {
 		if isCacheableReplayStatus(upResp.StatusCode) {
 			_ = o.replayStore.Complete(replayKey, replay.StoredResponse{
@@ -369,7 +434,7 @@ func (o *CrossPlaneOrchestrator) handleDirectSyncInfer(
 	// Decrement inFlightLLM before evaluating epoch-guarded response Plane B.
 	endLLM(finishReason)
 	if !beginRes.Untracked {
-		o.maybeTriggerResponsePlaneB(sessionID, beginRes.Epoch, syncReq.TurnIndex, upResp.Headers, postHints)
+		o.maybeTriggerResponsePlaneB(sessionID, activeEpoch.Load(), syncReq.TurnIndex, upResp.Headers, postHints, upResp.Body)
 	}
 
 	o.writeDirectSyncHTTPResponse(w, responseObject, syncReq.Stream, sessionID, callID, callID != "", preHints.Headers, upResp)
@@ -498,6 +563,17 @@ func (o *CrossPlaneOrchestrator) triggerActorPrewarm(
 	callID string,
 ) {
 	dec := o.engine.ClaimActorPrewarm(sessionID, replayOwned)
+	if !dec.ShouldPrewarm && dec.WaitPrewarm != nil {
+		select {
+		case <-dec.WaitPrewarm:
+		case <-ctx.Done():
+			return
+		}
+		// Re-claim once in case the in-flight prewarm (for example mid-stream
+		// Frame-1 retrying transient ResourceExhausted) failed and left the
+		// actor suspended.
+		dec = o.engine.ClaimActorPrewarm(sessionID, replayOwned)
+	}
 	if !dec.ShouldPrewarm {
 		return
 	}
@@ -540,16 +616,16 @@ func (o *CrossPlaneOrchestrator) armOpenLoopPrewarmTimer(
 	}()
 }
 
-// maybeTriggerResponsePlaneB inspects LLM completion headers and optional
-// router-plugin ResponseCompleteHints and triggers epoch-guarded O4 KV offload
-// + proactive prefetch + heavy-tail clean-evict when X-Tool-Wait-Estimate-Ms or
-// X-KV-Offload-Recommended: true indicates a long in-actor tool wait.
+// maybeTriggerResponsePlaneB inspects LLM completion headers, optional
+// router-plugin ResponseCompleteHints, and (in predictor-free mode) observed
+// tool_calls presence in respBody, triggering epoch-guarded O4 KV offload.
 func (o *CrossPlaneOrchestrator) maybeTriggerResponsePlaneB(
 	sessionID string,
 	completedEpoch uint64,
 	turnIdx int,
 	respHeaders http.Header,
 	postHints ResponseCompleteHints,
+	respBody []byte,
 ) {
 	toolEstMs := postHints.Prediction.EstimatedMs
 	if respHeaders != nil {
@@ -564,16 +640,99 @@ func (o *CrossPlaneOrchestrator) maybeTriggerResponsePlaneB(
 	if offloadRec && toolEstMs <= 0 {
 		toolEstMs = o.engine.Flags().EffectiveKVOffloadThresholdMs()
 	}
-	if toolEstMs <= 0 {
-		return
-	}
 
-	dec := o.engine.OnResponseToolWait(sessionID, completedEpoch, toolEstMs)
+	var dec policy.KVOffloadDecision
+	reason := "response_plane_b"
+	if toolEstMs > 0 {
+		dec = o.engine.OnResponseToolWait(sessionID, completedEpoch, toolEstMs)
+	} else if o.engine.Flags().IsPredictorFree() {
+		ct := ""
+		if respHeaders != nil {
+			ct = respHeaders.Get("Content-Type")
+		}
+		if responseHasToolCalls(ct, respBody) {
+			dec = o.engine.OnResponseObservedToolCalls(sessionID, completedEpoch)
+			reason = "response_observed_tool_calls"
+		}
+	}
 	if !dec.ShouldOffload {
 		return
 	}
 	o.responsePlaneBTriggers.Add(1)
-	o.triggerKVOffloadAndPrefetchForSession(sessionID, completedEpoch, dec, turnIdx, "response_plane_b")
+	o.triggerKVOffloadAndPrefetchForSession(sessionID, completedEpoch, dec, turnIdx, reason)
+}
+
+// responseHasToolCalls reports whether an OpenAI Chat Completions or Responses
+// API response body (either JSON or SSE stream) contains observed tool calls.
+func responseHasToolCalls(contentType string, rawBody []byte) bool {
+	if len(bytes.TrimSpace(rawBody)) == 0 {
+		return false
+	}
+	if isAlreadySSE(contentType, rawBody) {
+		found := false
+		forEachSSEEvent(rawBody, func(currentEvent string, data []byte) bool {
+			if _, ok := detectSSEFrame1ToolCall(currentEvent, data); ok {
+				found = true
+				return false
+			}
+			var chunk struct {
+				Type    string `json:"type"`
+				Choices []struct {
+					FinishReason string `json:"finish_reason"`
+				} `json:"choices"`
+				Response struct {
+					Output []struct {
+						Type string `json:"type"`
+					} `json:"output"`
+				} `json:"response"`
+			}
+			if json.Unmarshal(data, &chunk) != nil {
+				return true
+			}
+			for _, ch := range chunk.Choices {
+				if ch.FinishReason == "tool_calls" {
+					found = true
+					return false
+				}
+			}
+			if chunk.Type == "response.completed" || currentEvent == "response.completed" {
+				for _, item := range chunk.Response.Output {
+					if item.Type == "function_call" {
+						found = true
+						return false
+					}
+				}
+			}
+			return true
+		})
+		return found
+	}
+
+	var resp struct {
+		Choices []struct {
+			FinishReason string `json:"finish_reason"`
+			Message      struct {
+				ToolCalls []json.RawMessage `json:"tool_calls"`
+			} `json:"message"`
+		} `json:"choices"`
+		Output []struct {
+			Type string `json:"type"`
+		} `json:"output"`
+	}
+	if json.Unmarshal(rawBody, &resp) != nil {
+		return false
+	}
+	for _, ch := range resp.Choices {
+		if ch.FinishReason == "tool_calls" || len(ch.Message.ToolCalls) > 0 {
+			return true
+		}
+	}
+	for _, item := range resp.Output {
+		if item.Type == "function_call" {
+			return true
+		}
+	}
+	return false
 }
 
 func (o *CrossPlaneOrchestrator) cancelSessionKVTimer(sessionID string) {

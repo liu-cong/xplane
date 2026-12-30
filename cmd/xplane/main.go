@@ -39,6 +39,10 @@ type cliConfig struct {
 	atespace              string
 	ateEndpoint           string
 	ateTokenFile          string
+	ateCAFile             string
+	ateClientCertFile     string
+	ateClientKeyFile      string
+	ateServerName         string
 	wakeURLTemplate       string
 	kubectlPath           string
 	atespaces             string
@@ -60,6 +64,7 @@ type cliConfig struct {
 	suspendThresholdMs    float64
 	kvOffloadThresholdMs  float64
 	inActorReplay         bool
+	unconditionalSuspend  bool
 	prewarmMode           string
 	prewarmLeadMs         float64
 	suspendThresholdSet   bool
@@ -87,13 +92,17 @@ func parseFlags(args []string, stderr io.Writer) (cliConfig, error) {
 	fs.StringVar(&cfg.syncInferURL, "sync-infer-url", "", "Upstream direct OpenAI-compatible synchronous inference base URL (e.g. vLLM or llm-d-router)")
 	fs.StringVar(&cfg.toolURL, "tool-url", "http://127.0.0.1:8082", "Upstream async tool executor (tool-executor) or ateapi HTTP bridge base URL")
 	fs.StringVar(&cfg.selfURL, "self-url", "http://127.0.0.1:8080", "Externally reachable base URL for xplane callbacks (async inference and tool callbacks)")
-	fs.StringVar(&cfg.actorBackend, "actor-backend", string(cpo.ActorBackendToolExecutor), "Plane A actor backend: tool-executor (Topology 2) | kubectl-ate | ateapi-http (Topology 1)")
+	fs.StringVar(&cfg.actorBackend, "actor-backend", string(cpo.ActorBackendToolExecutor), "Plane A actor backend: tool-executor (Topology 2) | kubectl-ate | ateapi-http | ateapi-grpc (Topology 1)")
 	fs.StringVar(&cfg.kvBackend, "kv-backend", string(cpo.KVBackendKVAPI), "Plane B KV backend: kv-api (Topology 2) | session-control (Topology 1 llm-d-router SessionControlAPI)")
 	fs.StringVar(&cfg.routerPluginURL, "router-plugin-url", "", "Optional router-predictor-proxy base URL for direct synchronous inference PreRequest/ResponseComplete advisory hooks")
 	fs.StringVar(&cfg.sessionControlURL, "session-control-url", "", "llm-d-router SessionControlAPI base URL for --kv-backend=session-control (defaults to --sync-infer-url, then --infer-url)")
-	fs.StringVar(&cfg.atespace, "atespace", "default", "Default Agent Substrate atespace for kubectl-ate, ateapi-http, and session-control backends")
-	fs.StringVar(&cfg.ateEndpoint, "ate-endpoint", "", "Optional ATE API endpoint for kubectl-ate or ateapi-http (defaults to ATE_API_ENDPOINT)")
-	fs.StringVar(&cfg.ateTokenFile, "ate-token-file", "", "Optional ATE token file path (kubectl-ate defaults to ATE_TOKEN_FILE or /var/run/ate/token if mounted; ateapi-http defaults to ATE_TOKEN_FILE)")
+	fs.StringVar(&cfg.atespace, "atespace", "default", "Default Agent Substrate atespace for kubectl-ate, ateapi-http, ateapi-grpc, and session-control backends")
+	fs.StringVar(&cfg.ateEndpoint, "ate-endpoint", "", "Optional ATE API endpoint for kubectl-ate, ateapi-http, or ateapi-grpc (defaults to ATE_API_ENDPOINT)")
+	fs.StringVar(&cfg.ateTokenFile, "ate-token-file", "", "Optional ATE token file path (kubectl-ate and ateapi-grpc default to ATE_TOKEN_FILE or /var/run/ate/token if mounted; ateapi-http defaults to ATE_TOKEN_FILE)")
+	fs.StringVar(&cfg.ateCAFile, "ate-ca-file", "", "Optional ATE API TLS CA bundle path for ateapi-grpc (defaults to ATE_CA_FILE or /var/run/ate/ca.crt if mounted)")
+	fs.StringVar(&cfg.ateClientCertFile, "ate-client-cert-file", "", "Optional client certificate PEM path for mTLS with ateapi-grpc (defaults to ATE_CLIENT_CERT_FILE)")
+	fs.StringVar(&cfg.ateClientKeyFile, "ate-client-key-file", "", "Optional client private key PEM path for mTLS with ateapi-grpc (defaults to ATE_CLIENT_KEY_FILE)")
+	fs.StringVar(&cfg.ateServerName, "ate-server-name", "", "Optional TLS SNI / server name override for ateapi-grpc (defaults to ATE_SERVER_NAME or endpoint host)")
 	fs.StringVar(&cfg.wakeURLTemplate, "wake-url-template", "", "Optional HTTP GET wake URL template for ResumeActor (e.g. http://atenet-router/actors/%s/ready)")
 	fs.StringVar(&cfg.kubectlPath, "kubectl-path", "kubectl", "Path to kubectl binary for --actor-backend=kubectl-ate (local dev or custom images)")
 	fs.StringVar(&cfg.atespaces, "atespaces", "", "Comma-separated DNS-1123 allowlisted atespaces (empty disables allowlist)")
@@ -115,6 +124,7 @@ func parseFlags(args []string, stderr io.Writer) (cliConfig, error) {
 	fs.Float64Var(&cfg.suspendThresholdMs, "suspend-threshold-ms", protocol.DefaultSuspendThresholdMs, "Minimum X-LLM-Wait-Estimate-Ms to trigger O1 actor suspend")
 	fs.Float64Var(&cfg.kvOffloadThresholdMs, "kv-offload-threshold-ms", protocol.DefaultKVOffloadThresholdMs, "Minimum X-Tool-Wait-Estimate-Ms to trigger O4 KV offload")
 	fs.BoolVar(&cfg.inActorReplay, "in-actor-replay", false, "Enable mid-LLM suspend + X-Agent-Call-Id replay for in-actor-agent harnesses on sync endpoints (--sync-infer-url or bridged --infer-url)")
+	fs.BoolVar(&cfg.unconditionalSuspend, "unconditional-suspend", false, "Unconditionally suspend actors during LLM inference and offload KV on observed tool_calls without a latency predictor proxy")
 	fs.StringVar(&cfg.prewarmMode, "prewarm-mode", string(protocol.PrewarmModeFrame1), "Actor prewarm strategy: frame1 | open-loop-timer | demand-wake")
 	fs.Float64Var(&cfg.prewarmLeadMs, "prewarm-lead-ms", protocol.DefaultPrewarmLeadMs, "Lead time in ms before E[T_llm_ms] for open-loop-timer actor prewarm")
 	fs.IntVar(&cfg.replayMaxEntries, "replay-max-entries", replay.DefaultMaxEntries, "Maximum entries cached in the X-Agent-Call-Id replay store")
@@ -189,6 +199,7 @@ func buildOrchestrator(cfg cliConfig) (*cpo.CrossPlaneOrchestrator, error) {
 	flags.SessionIdleSleep = cfg.o5
 	flags.SessionInvokeKVPrewarm = cfg.o6
 	flags.InActorReplay = cfg.inActorReplay
+	flags.UnconditionalSuspend = cfg.unconditionalSuspend
 	flags.PrewarmMode = protocol.PrewarmMode(strings.ToLower(strings.TrimSpace(cfg.prewarmMode)))
 	if cfg.prewarmLeadSet {
 		flags.SetPrewarmLeadMs(cfg.prewarmLeadMs)
@@ -218,6 +229,10 @@ func buildOrchestrator(cfg cliConfig) (*cpo.CrossPlaneOrchestrator, error) {
 		Atespace:          cfg.atespace,
 		ATEEndpoint:       cfg.ateEndpoint,
 		ATETokenFile:      cfg.ateTokenFile,
+		ATECAFile:         cfg.ateCAFile,
+		ATEClientCertFile: cfg.ateClientCertFile,
+		ATEClientKeyFile:  cfg.ateClientKeyFile,
+		ATEServerName:     cfg.ateServerName,
 		WakeURLTemplate:   cfg.wakeURLTemplate,
 		KubectlPath:       cfg.kubectlPath,
 		ReplayMaxEntries:  cfg.replayMaxEntries,
