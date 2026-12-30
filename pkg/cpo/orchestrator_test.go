@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -1229,4 +1230,420 @@ func TestFrame1Before202_SkipsSuspendAndKeepsActorRunning(t *testing.T) {
 	if snap, ok := orch.engine.GetSession("s-f1-race"); !ok || snap.ActorState != protocol.ActorStateRunning {
 		t.Fatalf("N1: actor stranded after Frame-1-before-202: ok=%v snap=%+v", ok, snap)
 	}
+}
+
+func doJSON(t *testing.T, h http.Handler, method, path, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	return rr
+}
+
+func newTestOrch(t *testing.T, cfg Config) *CrossPlaneOrchestrator {
+	t.Helper()
+	cfg.ActorPlane, cfg.Flags = newRecordingActorPlane(), policy.DefaultOptimizationFlags()
+	orch, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(orch.Close)
+	return orch
+}
+
+type composableUpstream struct {
+	srv    *httptest.Server
+	failSt atomic.Int32
+	mu     sync.Mutex
+	hits   map[string]int
+}
+
+func (u *composableUpstream) hit(k string)       { u.mu.Lock(); u.hits[k]++; u.mu.Unlock() }
+func (u *composableUpstream) reset()             { u.mu.Lock(); clear(u.hits); u.mu.Unlock() }
+func (u *composableUpstream) count(k string) int { u.mu.Lock(); defer u.mu.Unlock(); return u.hits[k] }
+func (u *composableUpstream) failIfSet(w http.ResponseWriter) bool {
+	if st := u.failSt.Load(); st != 0 {
+		http.Error(w, "upstream down", int(st))
+		return true
+	}
+	return false
+}
+
+func newComposableUpstream(t *testing.T, sig protocol.AutoscalerSignals) *composableUpstream {
+	t.Helper()
+	u := &composableUpstream{hits: map[string]int{}}
+	u.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Path
+		switch {
+		case (p == "/v1/chat/completions" || p == "/v1/responses") && r.Method == http.MethodPost:
+			if u.hit("sync"); !u.failIfSet(w) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(w, `{"id":"direct","path":%q}`, p)
+			}
+		case p == "/v1/inference/background" && r.Method == http.MethodPost:
+			if u.hit("bg"); !u.failIfSet(w) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusAccepted)
+				_, _ = w.Write([]byte(`{"accepted":true,"backend":"gw"}`))
+			}
+		case strings.HasPrefix(p, "/v1/kv/") && strings.HasSuffix(p, "/offload"):
+			u.hit("kv")
+		case strings.HasPrefix(p, "/v1alpha/sessions/") && strings.HasSuffix(p, "/archive"):
+			u.hit("sc")
+		case strings.HasPrefix(p, "/v1/sessions/") && strings.HasSuffix(p, "/state"):
+			var req protocol.SessionStateRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			u.hit(string(req.State))
+		case p == "/v1/signals":
+			u.hit("sig")
+			_ = json.NewEncoder(w).Encode(sig)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(u.srv.Close)
+	return u
+}
+
+func TestComposableInference_ConfigAndCapabilities(t *testing.T) {
+	t.Parallel()
+	const gwURL, syncURL = "http://127.0.0.1:18081", "http://127.0.0.1:18082"
+
+	for _, tc := range []struct {
+		name string
+		cfg  Config
+	}{
+		{"zero_endpoints", Config{}},
+		{"whitespace_gw", Config{InferGatewayURL: "   "}},
+		{"whitespace_sync", Config{SyncInferURL: "\t\n "}},
+		{"sync_with_whitespace_gw", Config{SyncInferURL: syncURL, InferGatewayURL: "   "}},
+		{"gw_with_whitespace_sync", Config{InferGatewayURL: gwURL, SyncInferURL: " "}},
+		{"malformed_gw", Config{InferGatewayURL: "ftp://user:secret-tok@bad.example"}},
+		{"malformed_sync", Config{SyncInferURL: "not-a-url"}},
+		{"gw_with_malformed_sync", Config{InferGatewayURL: gwURL, SyncInferURL: "://bad"}},
+		{"sync_with_malformed_gw", Config{SyncInferURL: syncURL, InferGatewayURL: "://bad"}},
+		{"whitespace_router_plugin", Config{SyncInferURL: syncURL, RouterPluginURL: "   "}},
+		{"whitespace_session_control", Config{SyncInferURL: syncURL, KVBackend: KVBackendSessionControl, SessionControlURL: "   "}},
+		{"empty_host_gw", Config{InferGatewayURL: "http://:8081"}},
+		{"query_gw", Config{InferGatewayURL: "http://127.0.0.1:18081?token=secret-tok"}},
+		{"trailing_query_gw", Config{InferGatewayURL: "http://127.0.0.1:18081?"}},
+		{"fragment_sync", Config{SyncInferURL: "http://127.0.0.1:18082#secret-tok"}},
+		{"trailing_fragment_sync", Config{SyncInferURL: "http://127.0.0.1:18082#"}},
+		{"unicode_space_gw", Config{InferGatewayURL: "http://127.0.0.1:18081\u00a0"}},
+		{"async_only_bad_router_plugin", Config{InferGatewayURL: gwURL, RouterPluginURL: "http://127.0.0.1:8086?k=secret-tok"}},
+	} {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			cfg := tc.cfg
+			cfg.ActorPlane = newRecordingActorPlane()
+			if orch, err := New(cfg); !errors.Is(err, protocol.ErrInvalidConfig) || strings.Contains(err.Error(), "secret-tok") {
+				if orch != nil {
+					orch.Close()
+				}
+				t.Fatalf("New(%s) err = %v, want redacted ErrInvalidConfig", tc.name, err)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name, gw, sync, rp  string
+		wantSync, wantAsync bool
+	}{
+		{"async_only", gwURL, "", "http://127.0.0.1:8086", false, true},
+		{"direct_only", "", syncURL, "", true, false},
+		{"both", gwURL, syncURL, "", true, true},
+	} {
+		t.Run("caps/"+tc.name, func(t *testing.T) {
+			orch := newTestOrch(t, Config{InferGatewayURL: tc.gw, SyncInferURL: tc.sync, RouterPluginURL: tc.rp})
+			rr := doJSON(t, orch.AdminHandler(), http.MethodGet, "/v1alpha/config", "")
+			var view RuntimeConfigView
+			var raw map[string]any
+			if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &view) != nil || json.Unmarshal(rr.Body.Bytes(), &raw) != nil {
+				t.Fatalf("GET /v1alpha/config = %d %s", rr.Code, rr.Body.String())
+			}
+			rc := orch.RuntimeConfig()
+			sv, okS := raw["sync_inference"].(bool)
+			av, okA := raw["async_inference"].(bool)
+			if rc.SyncInference != tc.wantSync || rc.AsyncInference != tc.wantAsync ||
+				view.SyncInference != tc.wantSync || view.AsyncInference != tc.wantAsync ||
+				!okS || !okA || sv != tc.wantSync || av != tc.wantAsync {
+				t.Fatalf("caps mismatch: rc=(%v,%v) view=(%v,%v) json=(%v,%v) want=(%v,%v)",
+					rc.SyncInference, rc.AsyncInference, view.SyncInference, view.AsyncInference, sv, av, tc.wantSync, tc.wantAsync)
+			}
+			if _, has := raw["infer_mode"]; has || strings.Contains(rr.Body.String(), gwURL) || strings.Contains(rr.Body.String(), syncURL) {
+				t.Fatalf("leaked infer_mode or URLs: %s", rr.Body.String())
+			}
+			for _, body := range []string{`{"sync_inference":false}`, `{"async_inference":false}`} {
+				if pr := doJSON(t, orch.AdminHandler(), http.MethodPost, "/v1alpha/config", body); pr.Code != http.StatusBadRequest {
+					t.Fatalf("POST /v1alpha/config %s = %d, want 400", body, pr.Code)
+				}
+			}
+		})
+	}
+}
+
+func TestComposableInference_Routing(t *testing.T) {
+	t.Parallel()
+	const (
+		chatBody = `{"session_id":"s-chat","model":"m","messages":[{"role":"user","content":"hi"}]}`
+		respBody = `{"session_id":"s-resp","model":"m","input":"hi"}`
+		bgBody   = `{"request_id":"req-bg","session_id":"s-bg","actor_id":"default/box-1","callback_url":"https://callbacks.example.test/cb"}`
+	)
+	type step struct {
+		path, body                   string
+		directSt, gwSt               int32
+		wantCode, wantDirect, wantGW int
+	}
+	for _, tc := range []struct {
+		name   string
+		paired bool
+		steps  []step
+	}{
+		{"direct_only", false, []step{
+			{"/v1/chat/completions", chatBody, 0, 0, http.StatusOK, 1, 0},
+			{"/v1/responses", respBody, 0, 0, http.StatusOK, 2, 0},
+			{"/v1/chat/completions", chatBody, http.StatusServiceUnavailable, 0, http.StatusServiceUnavailable, 3, 0},
+		}},
+		{"both_endpoints", true, []step{
+			{"/v1/chat/completions", chatBody, 0, 0, http.StatusOK, 1, 0},
+			{"/v1/responses", respBody, 0, 0, http.StatusOK, 2, 0},
+			{"/v1/inference/background", bgBody, 0, 0, http.StatusAccepted, 2, 1},
+			{"/v1/chat/completions", chatBody, http.StatusServiceUnavailable, 0, http.StatusServiceUnavailable, 3, 1},
+			{"/v1/inference/background", bgBody, 0, http.StatusServiceUnavailable, http.StatusServiceUnavailable, 3, 2},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			direct := newComposableUpstream(t, protocol.AutoscalerSignals{})
+			cfg := Config{SyncInferURL: direct.srv.URL}
+			var gw *composableUpstream
+			if tc.paired {
+				gw = newComposableUpstream(t, protocol.AutoscalerSignals{})
+				cfg.InferGatewayURL = gw.srv.URL
+			}
+			orch := newTestOrch(t, cfg)
+			if !tc.paired {
+				orch.SetSelfBaseURL("http://127.0.0.1:18080")
+				if rr := doJSON(t, orch.DataHandler(), http.MethodPost, "/v1/inference/background", bgBody); rr.Code != http.StatusNotImplemented {
+					t.Fatalf("background = %d, want 501", rr.Code)
+				}
+				infC, f1C, toolC := orch.PendingCallbackCounts()
+				if m := orch.Metrics(); direct.count("sync")+direct.count("bg") != 0 ||
+					m.SessionsTracked != 0 || m.InferRequestsProxied != 0 || infC+f1C+toolC != 0 {
+					t.Fatalf("501 side effects: direct=(%d,%d) sessions=%d proxied=%d cbs=(%d,%d,%d)",
+						direct.count("sync"), direct.count("bg"), m.SessionsTracked, m.InferRequestsProxied, infC, f1C, toolC)
+				}
+				orch.SetSelfBaseURL("")
+			}
+			for _, st := range tc.steps {
+				direct.failSt.Store(st.directSt)
+				if gw != nil {
+					gw.failSt.Store(st.gwSt)
+				}
+				rr := doJSON(t, orch.DataHandler(), http.MethodPost, st.path, st.body)
+				if rr.Code != st.wantCode ||
+					(st.wantCode == http.StatusOK && (!strings.Contains(rr.Body.String(), st.path) || rr.Header().Get(protocol.HeaderBridgeMode) != "direct-sync")) ||
+					(st.wantCode == http.StatusAccepted && !strings.Contains(rr.Body.String(), `"gw"`)) {
+					t.Fatalf("POST %s = %d mode=%q body=%s, want %d", st.path, rr.Code, rr.Header().Get(protocol.HeaderBridgeMode), rr.Body.String(), st.wantCode)
+				}
+				gotGW := 0
+				if gw != nil {
+					gotGW = gw.count("bg")
+				}
+				if direct.count("sync") != st.wantDirect || gotGW != st.wantGW {
+					t.Fatalf("after %s counts=(direct=%d,gw=%d), want (%d,%d)", st.path, direct.count("sync"), gotGW, st.wantDirect, st.wantGW)
+				}
+			}
+			if m := orch.Metrics(); m.DirectSyncRequests != 3 || m.SyncRequestsBridged != 0 {
+				t.Fatalf("metrics=(direct=%d,bridged=%d), want (3,0)", m.DirectSyncRequests, m.SyncRequestsBridged)
+			}
+		})
+	}
+}
+
+func TestComposableInference_ControlTargets(t *testing.T) {
+	t.Parallel()
+	gw := newComposableUpstream(t, protocol.AutoscalerSignals{InferQueueDepth: 9, PeakInferQueueDepth: 11, RecommendedGPUReplicas: 4})
+	direct := newComposableUpstream(t, protocol.AutoscalerSignals{InferQueueDepth: 1, RecommendedGPUReplicas: 1})
+	explicit := newComposableUpstream(t, protocol.AutoscalerSignals{})
+	resetAll := func() { gw.reset(); direct.reset(); explicit.reset() }
+	bindAndIdle := func(t *testing.T, orch *CrossPlaneOrchestrator, sid string) {
+		t.Helper()
+		if rr := doJSON(t, orch.AdminHandler(), http.MethodPost, "/v1alpha/sessions/"+sid+"/bind", `{"actor_id":"default/box-1","actor_role":"tool-executor"}`); rr.Code != http.StatusOK {
+			t.Fatalf("bind %s = %d", sid, rr.Code)
+		}
+		if rr := doJSON(t, orch.DataHandler(), http.MethodPost, "/v1/sessions/"+sid+"/state", `{"state":"idle"}`); rr.Code != http.StatusOK {
+			t.Fatalf("idle %s = %d", sid, rr.Code)
+		}
+	}
+
+	// Counts order: gw.kv, direct.kv, explicit.kv, gw.sc, direct.sc, explicit.sc.
+	for _, tc := range []struct {
+		name string
+		cfg  Config
+		want [6]int
+	}{
+		{"kvapi_both", Config{InferGatewayURL: gw.srv.URL, SyncInferURL: direct.srv.URL, KVBackend: KVBackendKVAPI}, [6]int{1, 0, 0, 0, 0, 0}},
+		{"kvapi_direct_only", Config{SyncInferURL: direct.srv.URL, KVBackend: KVBackendKVAPI}, [6]int{0, 1, 0, 0, 0, 0}},
+		{"sc_explicit_wins", Config{InferGatewayURL: gw.srv.URL, SyncInferURL: direct.srv.URL, SessionControlURL: explicit.srv.URL, KVBackend: KVBackendSessionControl}, [6]int{0, 0, 0, 0, 0, 1}},
+		{"sc_both_prefers_direct", Config{InferGatewayURL: gw.srv.URL, SyncInferURL: direct.srv.URL, KVBackend: KVBackendSessionControl}, [6]int{0, 0, 0, 0, 1, 0}},
+		{"sc_gw_only", Config{InferGatewayURL: gw.srv.URL, KVBackend: KVBackendSessionControl}, [6]int{0, 0, 0, 1, 0, 0}},
+	} {
+		t.Run("kv/"+tc.name, func(t *testing.T) {
+			resetAll()
+			bindAndIdle(t, newTestOrch(t, tc.cfg), "s-"+tc.name)
+			if got := [6]int{gw.count("kv"), direct.count("kv"), explicit.count("kv"), gw.count("sc"), direct.count("sc"), explicit.count("sc")}; got != tc.want {
+				t.Fatalf("%s kv/sc hits = %v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+
+	// Counts order: gw.(sig,idle,delete), direct.(sig,idle,delete).
+	for _, tc := range []struct {
+		name               string
+		cfg                Config
+		wantDepth, wantGPU int
+		want               [6]int
+	}{
+		{"both_uses_gw", Config{InferGatewayURL: gw.srv.URL, SyncInferURL: direct.srv.URL}, 9, 4, [6]int{1, 1, 1, 0, 0, 0}},
+		{"direct_only_local", Config{SyncInferURL: direct.srv.URL}, 0, 1, [6]int{0, 0, 0, 0, 0, 0}},
+	} {
+		t.Run("ctrl/"+tc.name, func(t *testing.T) {
+			resetAll()
+			orch := newTestOrch(t, tc.cfg)
+			rr := doJSON(t, orch.AdminHandler(), http.MethodGet, "/v1alpha/signals", "")
+			var sig protocol.AutoscalerSignals
+			if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &sig) != nil ||
+				sig.InferDegraded || sig.InferQueueDepth != tc.wantDepth || sig.RecommendedGPUReplicas != tc.wantGPU {
+				t.Fatalf("signals = %d %+v, want depth=%d gpu=%d", rr.Code, sig, tc.wantDepth, tc.wantGPU)
+			}
+			bindAndIdle(t, orch, "s-"+tc.name)
+			if dr := doJSON(t, orch.AdminHandler(), http.MethodDelete, "/v1alpha/sessions/s-"+tc.name, ""); dr.Code != http.StatusOK {
+				t.Fatalf("DELETE session = %d, want 200", dr.Code)
+			}
+			if got := [6]int{gw.count("sig"), gw.count("idle"), gw.count("delete"), direct.count("sig"), direct.count("idle"), direct.count("delete")}; got != tc.want {
+				t.Fatalf("%s ctrl hits = %v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+}
+
+type minAsyncPlane struct{ hits atomic.Int32 }
+
+func (p *minAsyncPlane) SubmitAsync(context.Context, []byte, http.Header, string, string) (UpstreamResponse, error) {
+	p.hits.Add(1)
+	return UpstreamResponse{StatusCode: http.StatusAccepted, Body: []byte(`{"accepted":true}`)}, nil
+}
+
+type minSyncPlane struct{ hits atomic.Int32 }
+
+func (p *minSyncPlane) InvokeSync(context.Context, string, []byte, http.Header, map[string]string, string, string) (UpstreamResponse, error) {
+	p.hits.Add(1)
+	return UpstreamResponse{StatusCode: http.StatusOK, Body: []byte(`{"id":"min-sync","choices":[{"finish_reason":"stop"}]}`)}, nil
+}
+
+type syncCtrlPlane struct {
+	minSyncPlane
+	ctrlHits, sigHits atomic.Int32
+}
+
+func (p *syncCtrlPlane) NotifySessionState(context.Context, string, []byte, http.Header, string) (int, error) {
+	p.ctrlHits.Add(1)
+	return http.StatusOK, nil
+}
+func (p *syncCtrlPlane) DeleteSession(context.Context, string, []byte) error {
+	p.ctrlHits.Add(1)
+	return nil
+}
+func (p *syncCtrlPlane) Signals(context.Context) (protocol.AutoscalerSignals, error) {
+	p.sigHits.Add(1)
+	return protocol.AutoscalerSignals{RecommendedGPUReplicas: 7}, nil
+}
+
+type noopKVPlane struct{}
+
+func (noopKVPlane) OffloadKV(context.Context, string, protocol.KVHint) error  { return nil }
+func (noopKVPlane) PrefetchKV(context.Context, string, protocol.KVHint) error { return nil }
+
+func TestComposableInference_InjectedPlanesAndTimeouts(t *testing.T) {
+	t.Parallel()
+	var (
+		_ InferencePredictor      = (*DirectSyncInferencePlane)(nil)
+		_ InferenceSessionControl = (*HTTPAsyncInferencePlane)(nil)
+		_ InferenceSignals        = (*HTTPAsyncInferencePlane)(nil)
+	)
+	assertDegradedSignals := func(t *testing.T, orch *CrossPlaneOrchestrator) {
+		t.Helper()
+		var sig protocol.AutoscalerSignals
+		if rr := doJSON(t, orch.AdminHandler(), http.MethodGet, "/v1alpha/signals", ""); rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &sig) != nil || !sig.InferDegraded || sig.RecommendedGPUReplicas != 0 {
+			t.Fatalf("signals = %d %+v, want degraded=true gpu=0", rr.Code, sig)
+		}
+	}
+
+	t.Run("paired_min_async_no_direct_fallback", func(t *testing.T) {
+		var gotPath string
+		prefixed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotPath = r.URL.Path
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"ok"}`))
+		}))
+		t.Cleanup(prefixed.Close)
+		minAsync := &minAsyncPlane{}
+		orch := newTestOrch(t, Config{AsyncInferPlane: minAsync, SyncInferURL: prefixed.URL + "/proxy/v1/", KVPlane: noopKVPlane{}})
+		if rr := doJSON(t, orch.DataHandler(), http.MethodPost, "/v1/chat/completions", `{"session_id":"s-p","model":"m","messages":[{"role":"user","content":"hi"}]}`); rr.Code != http.StatusOK || gotPath != "/proxy/v1/v1/chat/completions" {
+			t.Fatalf("direct sync = %d path=%q", rr.Code, gotPath)
+		}
+		if rr := doJSON(t, orch.DataHandler(), http.MethodPost, "/v1/inference/background", `{"request_id":"r1","session_id":"s-p","actor_id":"default/a","callback_url":"https://cb.example.test/c"}`); rr.Code != http.StatusAccepted || minAsync.hits.Load() != 1 {
+			t.Fatalf("bg = %d hits=%d", rr.Code, minAsync.hits.Load())
+		}
+		assertDegradedSignals(t, orch)
+
+		syncCtrl := &syncCtrlPlane{}
+		paired := newTestOrch(t, Config{AsyncInferPlane: &minAsyncPlane{}, SyncInferPlane: syncCtrl, KVPlane: noopKVPlane{}})
+		assertDegradedSignals(t, paired)
+		if rr := doJSON(t, paired.AdminHandler(), http.MethodPost, "/v1alpha/sessions/s-nf/bind", `{"actor_id":"default/box-1","actor_role":"tool-executor"}`); rr.Code != http.StatusOK {
+			t.Fatalf("bind = %d", rr.Code)
+		}
+		if rr := doJSON(t, paired.DataHandler(), http.MethodPost, "/v1/sessions/s-nf/state", `{"state":"idle"}`); rr.Code != http.StatusOK {
+			t.Fatalf("state = %d", rr.Code)
+		}
+		if rr := doJSON(t, paired.AdminHandler(), http.MethodDelete, "/v1alpha/sessions/s-nf", ""); rr.Code != http.StatusOK {
+			t.Fatalf("delete = %d", rr.Code)
+		}
+		if syncCtrl.ctrlHits.Load() != 0 || syncCtrl.sigHits.Load() != 0 {
+			t.Fatalf("sync fallback invoked: ctrl=%d sig=%d", syncCtrl.ctrlHits.Load(), syncCtrl.sigHits.Load())
+		}
+	})
+
+	t.Run("direct_min_sync_missing_predictor_and_signals", func(t *testing.T) {
+		minSync := &minSyncPlane{}
+		orch := newTestOrch(t, Config{SyncInferPlane: minSync, KVPlane: noopKVPlane{}})
+		if rr := doJSON(t, orch.DataHandler(), http.MethodPost, "/v1/chat/completions", `{"session_id":"s-m","model":"m","messages":[{"role":"user","content":"hi"}]}`); rr.Code != http.StatusOK || minSync.hits.Load() != 1 {
+			t.Fatalf("min sync = %d hits=%d", rr.Code, minSync.hits.Load())
+		}
+		assertDegradedSignals(t, orch)
+		if rr := doJSON(t, orch.DataHandler(), http.MethodPost, "/v1/sessions/s-m/state", `{"state":"idle"}`); rr.Code != http.StatusOK {
+			t.Fatalf("state = %d", rr.Code)
+		}
+	})
+
+	t.Run("paired_timeouts_and_httpclient_override", func(t *testing.T) {
+		const gwURL, syncURL = "http://127.0.0.1:18081", "http://127.0.0.1:18082"
+		orch := newTestOrch(t, Config{InferGatewayURL: gwURL, SyncInferURL: syncURL, SyncTimeout: 2 * time.Minute})
+		ac, sc := orch.asyncInferPlane.(*HTTPAsyncInferencePlane).httpClient, orch.syncInferPlane.(*DirectSyncInferencePlane).httpClient
+		if ac.Timeout != defaultHTTPTimeout || sc.Timeout != 2*time.Minute+10*time.Second || ac.Transport != sc.Transport {
+			t.Fatalf("paired clients: async=%v sync=%v sharedTransport=%v", ac.Timeout, sc.Timeout, ac.Transport == sc.Transport)
+		}
+		shortOrch := newTestOrch(t, Config{InferGatewayURL: gwURL, SyncInferURL: syncURL, SyncTimeout: 5 * time.Second})
+		if got := shortOrch.syncInferPlane.(*DirectSyncInferencePlane).httpClient.Timeout; got != defaultHTTPTimeout {
+			t.Fatalf("short sync client timeout = %v, want %v", got, defaultHTTPTimeout)
+		}
+		custom := &http.Client{Timeout: 7 * time.Second}
+		ovr := newTestOrch(t, Config{InferGatewayURL: gwURL, SyncInferURL: syncURL, HTTPClient: custom})
+		if ovr.asyncInferPlane.(*HTTPAsyncInferencePlane).httpClient != custom || ovr.syncInferPlane.(*DirectSyncInferencePlane).httpClient != custom {
+			t.Fatalf("explicit HTTPClient override not respected")
+		}
+	})
 }

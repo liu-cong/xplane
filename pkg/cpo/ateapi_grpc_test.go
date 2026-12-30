@@ -180,8 +180,7 @@ func TestATEAPIGRPCActorPlane_TLS_TokenRotation_And_ResourceExhausted(t *testing
 	defer inferSrv.Close()
 
 	orch, err := New(Config{
-		InferGatewayURL:   inferSrv.URL,
-		InferMode:         InferModeDirectSync,
+		SyncInferURL:      inferSrv.URL,
 		ActorBackend:      ActorBackendATEAPIGRPC,
 		ATEEndpoint:       ln.Addr().String(),
 		ATECAFile:         caPath,
@@ -674,8 +673,7 @@ func TestNew_ClosesATEAPIGRPCConnOnInitPlanesError(t *testing.T) {
 	// Valid ateapi-grpc ActorPlane, invalid SessionControlURL triggers initPlanes error
 	// after ATEAPIGRPCActorPlane was constructed.
 	orch, err := New(Config{
-		InferGatewayURL:   inferSrv.URL,
-		InferMode:         InferModeDirectSync,
+		SyncInferURL:      inferSrv.URL,
 		ActorBackend:      ActorBackendATEAPIGRPC,
 		ATEEndpoint:       "127.0.0.1:443",
 		ATECAFile:         caPath,

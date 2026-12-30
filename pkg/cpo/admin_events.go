@@ -36,14 +36,16 @@ type DecisionEvent struct {
 }
 
 // RuntimeConfigView is returned by GET /v1alpha/config and POST /v1alpha/config.
-// It exposes all OptimizationFlags together with backend modes and Topology 1
-// gateway-ui aliases (`plane_a_enabled`, `plane_b_enabled`, `actor_prewarm_lead_ms`).
+// It exposes all OptimizationFlags together with read-only upstream inference
+// capability booleans, actor/KV backend selectors, and Topology 1 gateway-ui
+// aliases (`plane_a_enabled`, `plane_b_enabled`, `actor_prewarm_lead_ms`).
 type RuntimeConfigView struct {
 	policy.OptimizationFlags
 	PlaneAEnabled      bool         `json:"plane_a_enabled"`
 	PlaneBEnabled      bool         `json:"plane_b_enabled"`
 	ActorPrewarmLeadMs float64      `json:"actor_prewarm_lead_ms"`
-	InferMode          InferMode    `json:"infer_mode"`
+	SyncInference      bool         `json:"sync_inference"`
+	AsyncInference     bool         `json:"async_inference"`
 	ActorBackend       ActorBackend `json:"actor_backend"`
 	KVBackend          KVBackend    `json:"kv_backend"`
 }
@@ -89,7 +91,8 @@ func (o *CrossPlaneOrchestrator) RuntimeConfig() RuntimeConfigView {
 		PlaneAEnabled:      f.ActorSuspendOnLLMWait,
 		PlaneBEnabled:      f.KVOffloadOnToolWait,
 		ActorPrewarmLeadMs: f.PrewarmLeadMs,
-		InferMode:          o.inferMode,
+		SyncInference:      o.syncInferPlane != nil,
+		AsyncInference:     o.asyncInferPlane != nil,
 		ActorBackend:       o.actorBackend,
 		KVBackend:          o.kvBackend,
 	}

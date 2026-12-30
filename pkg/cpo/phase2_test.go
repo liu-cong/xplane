@@ -52,8 +52,7 @@ func TestSplitBreakers_ResumeResourceExhaustedExempt_AndIndependentFailure(t *te
 		defer inferSrv.Close()
 
 		orch, err := New(Config{
-			InferGatewayURL:   inferSrv.URL,
-			InferMode:         InferModeDirectSync,
+			SyncInferURL:      inferSrv.URL,
 			ActorBackend:      ActorBackendATEAPIHTTP,
 			ATEEndpoint:       ateSrv.URL,
 			KVBackend:         KVBackendSessionControl,
@@ -156,8 +155,7 @@ func TestSplitBreakers_ResumeResourceExhaustedExempt_AndIndependentFailure(t *te
 		defer inferSrv.Close()
 
 		orch, err := New(Config{
-			InferGatewayURL:   inferSrv.URL,
-			InferMode:         InferModeDirectSync,
+			SyncInferURL:      inferSrv.URL,
 			ActorBackend:      ActorBackendATEAPIHTTP,
 			ATEEndpoint:       ateSrv.URL,
 			KVBackend:         KVBackendSessionControl,
@@ -296,8 +294,7 @@ func TestTopo1_StreamingSSE_Frame1WakeMidStream_AndExactReplay(t *testing.T) {
 		flags.SuspendThresholdMs = 500
 
 		orch, err := New(Config{
-			InferGatewayURL:   upstream.URL,
-			InferMode:         InferModeDirectSync,
+			SyncInferURL:      upstream.URL,
 			RouterPluginURL:   pred.URL,
 			ActorPlane:        actorRec,
 			KVBackend:         KVBackendSessionControl,
@@ -423,8 +420,7 @@ func TestTopo1_StreamingSSE_Frame1WakeMidStream_AndExactReplay(t *testing.T) {
 		flags.SuspendThresholdMs = 500
 
 		orch, err := New(Config{
-			InferGatewayURL:   upstream.URL,
-			InferMode:         InferModeDirectSync,
+			SyncInferURL:      upstream.URL,
 			RouterPluginURL:   pred.URL,
 			ActorPlane:        actorRec,
 			KVBackend:         KVBackendSessionControl,
@@ -509,8 +505,7 @@ func TestTopo1_StreamingSSE_Frame1WakeMidStream_AndExactReplay(t *testing.T) {
 		flags.SuspendThresholdMs = 500
 
 		orch, err := New(Config{
-			InferGatewayURL:   upstream.URL,
-			InferMode:         InferModeDirectSync,
+			SyncInferURL:      upstream.URL,
 			RouterPluginURL:   pred.URL,
 			ActorPlane:        actorRec,
 			KVBackend:         KVBackendSessionControl,
@@ -631,8 +626,7 @@ func TestTopo1_PredictorFree_UnconditionalSuspend_Frame1Wake_AndObservedToolCall
 
 		// Note: RouterPluginURL is intentionally EMPTY (zero router-predictor-proxy).
 		orch, err := New(Config{
-			InferGatewayURL:   upstream.URL,
-			InferMode:         InferModeDirectSync,
+			SyncInferURL:      upstream.URL,
 			ActorPlane:        actorRec,
 			KVBackend:         KVBackendSessionControl,
 			SessionControlURL: upstream.URL,
@@ -741,8 +735,7 @@ func TestTopo1_PredictorFree_UnconditionalSuspend_Frame1Wake_AndObservedToolCall
 		flags.PrewarmMode = protocol.PrewarmModeDemandWake
 
 		orch, err := New(Config{
-			InferGatewayURL:   upstream.URL,
-			InferMode:         InferModeDirectSync,
+			SyncInferURL:      upstream.URL,
 			ActorPlane:        actorRec,
 			KVBackend:         KVBackendSessionControl,
 			SessionControlURL: upstream.URL,
@@ -900,8 +893,7 @@ func TestTopo1_StreamingSSE_RouterPluginPredictTool_TriggersPlaneB(t *testing.T)
 		flags.KVOffloadThresholdMs = 1500
 
 		orch, err := New(Config{
-			InferGatewayURL:   upstream.URL,
-			InferMode:         InferModeDirectSync,
+			SyncInferURL:      upstream.URL,
 			RouterPluginURL:   routerPlugin.URL,
 			ActorPlane:        actorRec,
 			KVBackend:         KVBackendSessionControl,
@@ -1014,8 +1006,7 @@ func TestTopo1_StreamingSSE_RouterPluginPredictTool_TriggersPlaneB(t *testing.T)
 		flags.KVOffloadThresholdMs = 1500
 
 		orch, err := New(Config{
-			InferGatewayURL:   upstream.URL,
-			InferMode:         InferModeDirectSync,
+			SyncInferURL:      upstream.URL,
 			RouterPluginURL:   routerPlugin.URL,
 			ActorPlane:        actorRec,
 			KVBackend:         KVBackendSessionControl,
@@ -1110,8 +1101,7 @@ func TestTopo1_MultiLineSSEData_Frame1Wake_FinishReason_AndKVOffload(t *testing.
 	flags.SetSuspendThresholdMs(0)
 
 	orch, err := New(Config{
-		InferGatewayURL:   upstream.URL,
-		InferMode:         InferModeDirectSync,
+		SyncInferURL:      upstream.URL,
 		ActorPlane:        actorRec,
 		KVBackend:         KVBackendSessionControl,
 		SessionControlURL: upstream.URL,
@@ -1268,7 +1258,6 @@ func TestAsyncGateway_SyncInfer_Frame1EpochBump_StillTriggersPlaneB(t *testing.T
 
 			orch, err := New(Config{
 				InferGatewayURL: fakeGateway.URL,
-				InferMode:       InferModeAsyncGateway,
 				ActorPlane:      actorRec,
 				KVBackend:       KVBackendKVAPI,
 				Flags:           flags,
@@ -1413,8 +1402,7 @@ func TestTopo1_Frame1TransientResourceExhaustedOverlappingDONE_PostCompletionWak
 	flags.SetSuspendThresholdMs(0)
 
 	orch, err := New(Config{
-		InferGatewayURL:   upstream.URL,
-		InferMode:         InferModeDirectSync,
+		SyncInferURL:      upstream.URL,
 		ActorPlane:        actorPlane,
 		KVBackend:         KVBackendSessionControl,
 		SessionControlURL: upstream.URL,
@@ -1468,4 +1456,361 @@ func TestTopo1_Frame1TransientResourceExhaustedOverlappingDONE_PostCompletionWak
 		snap, ok := orch.engine.GetSession("s-overlap")
 		return ok && snap.ActorState == protocol.ActorStateRunning
 	}, "actor transitioned to Running after post-completion wake")
+}
+
+type recordingKVPlane struct {
+	offloads   atomic.Int32
+	prefetches atomic.Int32
+	lastTier   atomic.Value
+}
+
+func (p *recordingKVPlane) OffloadKV(_ context.Context, _ string, hint protocol.KVHint) error {
+	p.offloads.Add(1)
+	p.lastTier.Store(hint.TargetTier)
+	return nil
+}
+
+func (p *recordingKVPlane) PrefetchKV(context.Context, string, protocol.KVHint) error {
+	p.prefetches.Add(1)
+	return nil
+}
+
+type customStreamingSyncPlane struct {
+	syncCalls      atomic.Int32
+	streamCalls    atomic.Int32
+	sawOnFrame1    atomic.Bool
+	streamFinished atomic.Bool
+	sseBody        []byte
+	jsonBody       []byte
+	releaseTail    chan struct{}
+	fireFrame1     bool
+	streamErr      atomic.Pointer[error]
+}
+
+func (p *customStreamingSyncPlane) InvokeSync(context.Context, string, []byte, http.Header, map[string]string, string, string) (UpstreamResponse, error) {
+	p.syncCalls.Add(1)
+	hdr := make(http.Header)
+	hdr.Set("Content-Type", "application/json")
+	return UpstreamResponse{StatusCode: http.StatusOK, Headers: hdr, Body: p.jsonBody}, nil
+}
+
+func (p *customStreamingSyncPlane) InvokeSyncStream(ctx context.Context, _ string, _ []byte, _ http.Header, _ map[string]string, _, _ string, onFrame1 func(Frame1ToolCallInfo)) (UpstreamResponse, error) {
+	p.streamCalls.Add(1)
+	if onFrame1 != nil {
+		p.sawOnFrame1.Store(true)
+		if p.fireFrame1 {
+			onFrame1(Frame1ToolCallInfo{ToolName: "bash", Stateful: true})
+		}
+	}
+	if p.releaseTail != nil {
+		select {
+		case <-p.releaseTail:
+		case <-ctx.Done():
+			return UpstreamResponse{}, ctx.Err()
+		}
+	}
+	if errPtr := p.streamErr.Load(); errPtr != nil && *errPtr != nil {
+		return UpstreamResponse{}, *errPtr
+	}
+	p.streamFinished.Store(true)
+	hdr := make(http.Header)
+	hdr.Set("Content-Type", "text/event-stream")
+	return UpstreamResponse{StatusCode: http.StatusOK, Headers: hdr, Body: p.sseBody}, nil
+}
+
+func TestStreamingInferencePlane_CustomSyncPlaneComposition(t *testing.T) {
+	t.Parallel()
+
+	var (
+		_ SyncInferencePlane      = (*customStreamingSyncPlane)(nil)
+		_ StreamingInferencePlane = (*customStreamingSyncPlane)(nil)
+		_ StreamingInferencePlane = (*DirectSyncInferencePlane)(nil)
+	)
+
+	const wantSSE = "data: {\"id\":\"chatcmpl-custom\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+	const wantJSON = `{"id":"chatcmpl-custom-json","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`
+
+	t.Run("DetachedFrame1WakesViaCustomSyncPlane", func(t *testing.T) {
+		t.Parallel()
+
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		doRelease := func() { releaseOnce.Do(func() { close(release) }) }
+
+		sp := &customStreamingSyncPlane{
+			sseBody:     []byte(wantSSE),
+			jsonBody:    []byte(wantJSON),
+			releaseTail: release,
+			fireFrame1:  true,
+		}
+		actorRec := newRecordingActorPlane()
+		kvRec := &recordingKVPlane{}
+		flags := policy.DefaultOptimizationFlags()
+		flags.InActorReplay = true
+		flags.PrewarmMode = protocol.PrewarmModeFrame1
+		flags.SetSuspendThresholdMs(0)
+
+		orch, err := New(Config{
+			SyncInferPlane: sp,
+			ActorPlane:     actorRec,
+			KVPlane:        kvRec,
+			Flags:          flags,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer orch.Close()
+		defer doRelease()
+
+		dataSrv := httptest.NewServer(orch.DataHandler())
+		defer dataSrv.Close()
+
+		payload := `{"session_id":"s-custom-stream","model":"m","stream":true,"messages":[{"role":"user","content":"run"}]}`
+		req, _ := http.NewRequest(http.MethodPost, dataSrv.URL+"/v1/chat/completions", strings.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(protocol.HeaderTargetActor, "default/actor-custom")
+		req.Header.Set(protocol.HeaderAgentCallID, "custom-sse:1:1")
+
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("detach request: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get(protocol.HeaderCPOSuspended) != "true" {
+			t.Fatalf("detach response = %d X-CPO-Suspended=%q, want 503 true", resp.StatusCode, resp.Header.Get(protocol.HeaderCPOSuspended))
+		}
+
+		select {
+		case reason := <-actorRec.resumeCh:
+			if reason != "topo1_sse_frame1_prewarm" {
+				t.Fatalf("wake reason = %q, want topo1_sse_frame1_prewarm", reason)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("custom StreamingInferencePlane onFrame1 did not wake suspended actor")
+		}
+		if sp.streamFinished.Load() {
+			t.Fatal("onFrame1 wake fired only after InvokeSyncStream returned")
+		}
+		if !sp.sawOnFrame1.Load() || sp.streamCalls.Load() != 1 || sp.syncCalls.Load() != 0 {
+			t.Fatalf("unexpected dispatch counts: sawOnFrame1=%v streamCalls=%d syncCalls=%d",
+				sp.sawOnFrame1.Load(), sp.streamCalls.Load(), sp.syncCalls.Load())
+		}
+
+		doRelease()
+
+		replayReq, _ := http.NewRequest(http.MethodPost, dataSrv.URL+"/v1/chat/completions", strings.NewReader(payload))
+		replayReq.Header.Set("Content-Type", "application/json")
+		replayReq.Header.Set(protocol.HeaderTargetActor, "default/actor-custom")
+		replayReq.Header.Set(protocol.HeaderAgentCallID, "custom-sse:1:1")
+
+		replayResp, err := http.DefaultClient.Do(replayReq)
+		if err != nil {
+			t.Fatalf("replay request: %v", err)
+		}
+		got, _ := io.ReadAll(replayResp.Body)
+		_ = replayResp.Body.Close()
+		if replayResp.StatusCode != http.StatusOK || replayResp.Header.Get(protocol.HeaderCPOReplayHit) != "true" {
+			t.Fatalf("replay status=%d replay_hit=%q, want 200 true", replayResp.StatusCode, replayResp.Header.Get(protocol.HeaderCPOReplayHit))
+		}
+		if !strings.HasPrefix(replayResp.Header.Get("Content-Type"), "text/event-stream") || string(got) != wantSSE {
+			t.Fatalf("replay ct=%q body=%q, want text/event-stream %q", replayResp.Header.Get("Content-Type"), string(got), wantSSE)
+		}
+
+		// activeEpoch continuity: Plane B KV offload fires after Frame-1 bumped epoch,
+		// and demand_wake_on_complete does not issue a duplicate ResumeActor.
+		waitUntil(t, 2*time.Second, func() bool {
+			snap, ok := orch.engine.GetSession("s-custom-stream")
+			m := orch.Metrics()
+			return ok && snap.InFlightLLM == 0 && kvRec.offloads.Load() == 1 &&
+				m.ResponsePlaneBTriggers == 1 && m.KVOffloadsTriggered == 1
+		}, "activeEpoch continuity triggered KV offload after custom onFrame1")
+		if gotTier, _ := kvRec.lastTier.Load().(protocol.KVTier); gotTier != protocol.KVTierDRAM {
+			t.Fatalf("KV offload target tier = %q, want DRAM", gotTier)
+		}
+		if susp, res := actorRec.counts(); susp != 1 || res != 1 {
+			t.Fatalf("actor lifecycle counts = (suspend=%d, resume=%d), want (1, 1)", susp, res)
+		}
+	})
+
+	t.Run("DetachedStreamErrorReleasesReplaySlotAndRetries", func(t *testing.T) {
+		t.Parallel()
+
+		sp := &customStreamingSyncPlane{
+			sseBody:    []byte(wantSSE),
+			jsonBody:   []byte(wantJSON),
+			fireFrame1: false,
+		}
+		streamResetErr := errors.New("upstream stream reset")
+		sp.streamErr.Store(&streamResetErr)
+
+		actorRec := newRecordingActorPlane()
+		flags := policy.DefaultOptimizationFlags()
+		flags.InActorReplay = true
+		flags.PrewarmMode = protocol.PrewarmModeFrame1
+		flags.SetSuspendThresholdMs(0)
+
+		orch, err := New(Config{
+			SyncInferPlane: sp,
+			ActorPlane:     actorRec,
+			KVPlane:        &recordingKVPlane{},
+			Flags:          flags,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer orch.Close()
+
+		dataSrv := httptest.NewServer(orch.DataHandler())
+		defer dataSrv.Close()
+
+		payload := `{"session_id":"s-custom-err","model":"m","stream":true,"messages":[{"role":"user","content":"retry"}]}`
+		req1, _ := http.NewRequest(http.MethodPost, dataSrv.URL+"/v1/chat/completions", strings.NewReader(payload))
+		req1.Header.Set("Content-Type", "application/json")
+		req1.Header.Set(protocol.HeaderTargetActor, "default/actor-err")
+		req1.Header.Set(protocol.HeaderAgentCallID, "custom-err:1:1")
+
+		resp1, err := http.DefaultClient.Do(req1)
+		if err != nil {
+			t.Fatalf("initial detach: %v", err)
+		}
+		_ = resp1.Body.Close()
+		if resp1.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("initial detach status = %d, want 503", resp1.StatusCode)
+		}
+
+		// Wait for failed stream to finish, wake actor, and release replay slot.
+		select {
+		case <-actorRec.resumeCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("actor not resumed after failed detached stream")
+		}
+		waitUntil(t, 2*time.Second, func() bool {
+			snap, ok := orch.engine.GetSession("s-custom-err")
+			return ok && snap.InFlightLLM == 0 && orch.Metrics().ReplayEntries == 0
+		}, "failed stream released replay slot without caching")
+
+		// Clear upstream error and retry the same X-Agent-Call-Id: must re-execute upstream.
+		sp.streamErr.Store(nil)
+		req2, _ := http.NewRequest(http.MethodPost, dataSrv.URL+"/v1/chat/completions", strings.NewReader(payload))
+		req2.Header.Set("Content-Type", "application/json")
+		req2.Header.Set(protocol.HeaderTargetActor, "default/actor-err")
+		req2.Header.Set(protocol.HeaderAgentCallID, "custom-err:1:1")
+		resp2, err := http.DefaultClient.Do(req2)
+		if err != nil {
+			t.Fatalf("retry detach: %v", err)
+		}
+		_ = resp2.Body.Close()
+		if resp2.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("retry status = %d, want fresh 503 detach (no negative cache)", resp2.StatusCode)
+		}
+
+		reqHit, _ := http.NewRequest(http.MethodPost, dataSrv.URL+"/v1/chat/completions", strings.NewReader(payload))
+		reqHit.Header.Set("Content-Type", "application/json")
+		reqHit.Header.Set(protocol.HeaderTargetActor, "default/actor-err")
+		reqHit.Header.Set(protocol.HeaderAgentCallID, "custom-err:1:1")
+		respHit, err := http.DefaultClient.Do(reqHit)
+		if err != nil {
+			t.Fatalf("replay hit: %v", err)
+		}
+		got, _ := io.ReadAll(respHit.Body)
+		_ = respHit.Body.Close()
+		if respHit.StatusCode != http.StatusOK || respHit.Header.Get(protocol.HeaderCPOReplayHit) != "true" || string(got) != wantSSE {
+			t.Fatalf("post-retry replay = status=%d hit=%q body=%q, want 200 true %q",
+				respHit.StatusCode, respHit.Header.Get(protocol.HeaderCPOReplayHit), string(got), wantSSE)
+		}
+		if gotCalls := sp.streamCalls.Load(); gotCalls != 2 {
+			t.Fatalf("streamCalls = %d, want 2 (re-executed after error)", gotCalls)
+		}
+	})
+
+	t.Run("NonDetachedStreamAndFallbackToInvokeSync", func(t *testing.T) {
+		t.Parallel()
+
+		sp := &customStreamingSyncPlane{
+			sseBody:  []byte(wantSSE),
+			jsonBody: []byte(wantJSON),
+		}
+		flags := policy.DefaultOptimizationFlags()
+		flags.InActorReplay = false
+		flags.PrewarmMode = protocol.PrewarmModeDemandWake
+
+		orch, err := New(Config{
+			SyncInferPlane: sp,
+			ActorPlane:     newRecordingActorPlane(),
+			KVPlane:        noopKVPlane{},
+			Flags:          flags,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer orch.Close()
+
+		dataSrv := httptest.NewServer(orch.DataHandler())
+		defer dataSrv.Close()
+
+		rStream, err := http.Post(dataSrv.URL+"/v1/chat/completions", "application/json",
+			strings.NewReader(`{"session_id":"s-custom-nd","model":"m","stream":true,"messages":[{"role":"user","content":"s"}]}`))
+		if err != nil {
+			t.Fatalf("stream request: %v", err)
+		}
+		gotSSE, _ := io.ReadAll(rStream.Body)
+		_ = rStream.Body.Close()
+		if rStream.StatusCode != http.StatusOK || !strings.HasPrefix(rStream.Header.Get("Content-Type"), "text/event-stream") || string(gotSSE) != wantSSE {
+			t.Fatalf("stream status=%d ct=%q body=%q", rStream.StatusCode, rStream.Header.Get("Content-Type"), string(gotSSE))
+		}
+		if sp.streamCalls.Load() != 1 || sp.syncCalls.Load() != 0 || sp.sawOnFrame1.Load() {
+			t.Fatalf("after stream:true counts = (stream=%d, sync=%d, sawOnFrame1=%v), want (1, 0, false)",
+				sp.streamCalls.Load(), sp.syncCalls.Load(), sp.sawOnFrame1.Load())
+		}
+
+		rJSON, err := http.Post(dataSrv.URL+"/v1/chat/completions", "application/json",
+			strings.NewReader(`{"session_id":"s-custom-nd","model":"m","stream":false,"messages":[{"role":"user","content":"j"}]}`))
+		if err != nil {
+			t.Fatalf("non-stream request: %v", err)
+		}
+		gotJSON, _ := io.ReadAll(rJSON.Body)
+		_ = rJSON.Body.Close()
+		if rJSON.StatusCode != http.StatusOK || string(gotJSON) != wantJSON {
+			t.Fatalf("non-stream status=%d body=%q", rJSON.StatusCode, string(gotJSON))
+		}
+		if sp.streamCalls.Load() != 1 || sp.syncCalls.Load() != 1 {
+			t.Fatalf("after stream:false counts = (stream=%d, sync=%d), want (1, 1)", sp.streamCalls.Load(), sp.syncCalls.Load())
+		}
+	})
+
+	t.Run("NonStreamingSyncPlaneFallsBackToInvokeSyncOnStreamTrue", func(t *testing.T) {
+		t.Parallel()
+
+		minSync := &minSyncPlane{}
+		if _, ok := any(minSync).(StreamingInferencePlane); ok {
+			t.Fatal("minSyncPlane must not implement StreamingInferencePlane")
+		}
+		orch, err := New(Config{
+			SyncInferPlane: minSync,
+			ActorPlane:     newRecordingActorPlane(),
+			KVPlane:        noopKVPlane{},
+			Flags:          policy.DefaultOptimizationFlags(),
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer orch.Close()
+
+		dataSrv := httptest.NewServer(orch.DataHandler())
+		defer dataSrv.Close()
+
+		resp, err := http.Post(dataSrv.URL+"/v1/chat/completions", "application/json",
+			strings.NewReader(`{"session_id":"s-min-stream","model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+		if err != nil {
+			t.Fatalf("non-streaming stream:true request: %v", err)
+		}
+		got, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || !strings.Contains(string(got), `"min-sync"`) {
+			t.Fatalf("fallback status=%d body=%q, want 200 containing min-sync", resp.StatusCode, string(got))
+		}
+		if minSync.hits.Load() != 1 {
+			t.Fatalf("minSync hits = %d, want 1", minSync.hits.Load())
+		}
+	})
 }

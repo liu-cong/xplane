@@ -168,8 +168,7 @@ func TestTopo1_InActorAgent_WithAndWithoutCallID_DetachAndReplay_ZeroDupLLM(t *t
 	flags.SuspendThresholdMs = 500
 
 	orch, err := New(Config{
-		InferGatewayURL:   upstream.URL,
-		InferMode:         InferModeDirectSync,
+		SyncInferURL:      upstream.URL,
 		RouterPluginURL:   routerPlugin.URL,
 		ActorPlane:        actorRec,
 		KVBackend:         KVBackendSessionControl,
@@ -389,8 +388,7 @@ func TestTopo1_InActorAgent_WithAndWithoutCallID_DetachAndReplay_ZeroDupLLM(t *t
 	flagsTimeout.PrewarmMode = protocol.PrewarmModeDemandWake
 	flagsTimeout.SuspendThresholdMs = 500
 	orchTimeout, err := New(Config{
-		InferGatewayURL:   slowUpstream.URL,
-		InferMode:         InferModeDirectSync,
+		SyncInferURL:      slowUpstream.URL,
 		RouterPluginURL:   timeoutPred.URL,
 		ActorPlane:        newRecordingActorPlane(),
 		KVBackend:         KVBackendSessionControl,
@@ -460,8 +458,7 @@ func TestTopo1_PrewarmModes_OpenLoopTimer_And_DemandWake(t *testing.T) {
 		flags.SuspendThresholdMs = 500
 
 		orch, err := New(Config{
-			InferGatewayURL:   upstream.URL,
-			InferMode:         InferModeDirectSync,
+			SyncInferURL:      upstream.URL,
 			RouterPluginURL:   predSrv.URL,
 			ActorPlane:        actorRec,
 			KVBackend:         KVBackendSessionControl,
@@ -524,8 +521,7 @@ func TestTopo1_PrewarmModes_OpenLoopTimer_And_DemandWake(t *testing.T) {
 		flags.SuspendThresholdMs = 500
 
 		orch, err := New(Config{
-			InferGatewayURL:   upstream.URL,
-			InferMode:         InferModeDirectSync,
+			SyncInferURL:      upstream.URL,
 			RouterPluginURL:   predSrv.URL,
 			ActorPlane:        actorRec,
 			KVBackend:         KVBackendSessionControl,
@@ -610,8 +606,7 @@ func TestTopo1_DirectSync_ResponseTriggeredPlaneB_SessionControlKV(t *testing.T)
 	flags.KVPrefetchWatchdogWaitMs = 500
 
 	orch, err := New(Config{
-		InferGatewayURL:   upstream.URL,
-		InferMode:         InferModeDirectSync,
+		SyncInferURL:      upstream.URL,
 		ActorPlane:        newRecordingActorPlane(),
 		KVBackend:         KVBackendSessionControl,
 		SessionControlURL: scSrv.URL,
@@ -810,8 +805,7 @@ func TestAdmin_LiveConfigUpdates_And_SSEDecisionFeed_NonBlockingSlowSubscriber(t
 	defer upstream.Close()
 
 	orch, err := New(Config{
-		InferGatewayURL:   upstream.URL,
-		InferMode:         InferModeDirectSync,
+		SyncInferURL:      upstream.URL,
 		ActorPlane:        newRecordingActorPlane(),
 		KVBackend:         KVBackendSessionControl,
 		SessionControlURL: upstream.URL,
@@ -837,6 +831,9 @@ func TestAdmin_LiveConfigUpdates_And_SSEDecisionFeed_NonBlockingSlowSubscriber(t
 	_ = rGet.Body.Close()
 	if !cfgView.ActorSuspendOnLLMWait || cfgView.InActorReplay || cfgView.PrewarmMode != protocol.PrewarmModeFrame1 {
 		t.Fatalf("unexpected default config view: %+v", cfgView)
+	}
+	if !cfgView.SyncInference || cfgView.AsyncInference {
+		t.Fatalf("direct-only config capabilities = (sync=%v, async=%v), want (true, false)", cfgView.SyncInference, cfgView.AsyncInference)
 	}
 
 	// 2. POST /v1alpha/config updates O1-O6, InActorReplay, PrewarmMode, thresholds atomically.
@@ -974,8 +971,7 @@ func TestRegressions_B1_B2_B3_I4_I5_I6_I7_I9_I10_Nits(t *testing.T) {
 		flags := policy.DefaultOptimizationFlags()
 		flags.InActorReplay = true
 		orch, err := New(Config{
-			InferGatewayURL:   upstream.URL,
-			InferMode:         InferModeDirectSync,
+			SyncInferURL:      upstream.URL,
 			ActorPlane:        newRecordingActorPlane(),
 			KVBackend:         KVBackendSessionControl,
 			SessionControlURL: upstream.URL,
@@ -1057,8 +1053,7 @@ func TestRegressions_B1_B2_B3_I4_I5_I6_I7_I9_I10_Nits(t *testing.T) {
 		flags := policy.DefaultOptimizationFlags()
 		flags.InActorReplay = true
 		orch, err := New(Config{
-			InferGatewayURL:   upstream.URL,
-			InferMode:         InferModeDirectSync,
+			SyncInferURL:      upstream.URL,
 			ActorPlane:        newRecordingActorPlane(),
 			KVBackend:         KVBackendSessionControl,
 			SessionControlURL: upstream.URL,
@@ -1154,8 +1149,7 @@ func TestRegressions_B1_B2_B3_I4_I5_I6_I7_I9_I10_Nits(t *testing.T) {
 		flags := policy.DefaultOptimizationFlags()
 		flags.InActorReplay = false
 		orch, err := New(Config{
-			InferGatewayURL:   upstream.URL,
-			InferMode:         InferModeDirectSync,
+			SyncInferURL:      upstream.URL,
 			RouterPluginURL:   pred.URL,
 			ActorPlane:        actorRec,
 			KVBackend:         KVBackendSessionControl,
@@ -1200,8 +1194,7 @@ func TestRegressions_B1_B2_B3_I4_I5_I6_I7_I9_I10_Nits(t *testing.T) {
 		flags := policy.DefaultOptimizationFlags()
 		flags.InActorReplay = true
 		orch, err := New(Config{
-			InferGatewayURL:   upstream.URL,
-			InferMode:         InferModeDirectSync,
+			SyncInferURL:      upstream.URL,
 			ActorPlane:        actorRec,
 			KVBackend:         KVBackendSessionControl,
 			SessionControlURL: upstream.URL,
@@ -1248,8 +1241,7 @@ func TestRegressions_B1_B2_B3_I4_I5_I6_I7_I9_I10_Nits(t *testing.T) {
 		flags.InActorReplay = true
 		flags.PrewarmMode = protocol.PrewarmModeDemandWake
 		orch, err := New(Config{
-			InferGatewayURL:   upstream.URL,
-			InferMode:         InferModeDirectSync,
+			SyncInferURL:      upstream.URL,
 			RouterPluginURL:   pred.URL,
 			ActorPlane:        actorFailSuspend,
 			KVBackend:         KVBackendSessionControl,
@@ -1292,8 +1284,7 @@ func TestRegressions_B1_B2_B3_I4_I5_I6_I7_I9_I10_Nits(t *testing.T) {
 		actorFlakyResume := newRecordingActorPlane()
 		actorFlakyResume.resumeFailN = 1
 		orch2, err := New(Config{
-			InferGatewayURL:   slowUp.URL,
-			InferMode:         InferModeDirectSync,
+			SyncInferURL:      slowUp.URL,
 			RouterPluginURL:   pred.URL,
 			ActorPlane:        actorFlakyResume,
 			KVBackend:         KVBackendSessionControl,
@@ -1352,8 +1343,7 @@ func TestRegressions_B1_B2_B3_I4_I5_I6_I7_I9_I10_Nits(t *testing.T) {
 		defer scSrv.Close()
 
 		orch, err := New(Config{
-			InferGatewayURL:   scSrv.URL,
-			InferMode:         InferModeDirectSync,
+			SyncInferURL:      scSrv.URL,
 			ActorPlane:        newRecordingActorPlane(),
 			KVBackend:         KVBackendSessionControl,
 			SessionControlURL: scSrv.URL,
@@ -1427,8 +1417,7 @@ func TestRegressions_B1_B2_B3_I4_I5_I6_I7_I9_I10_Nits(t *testing.T) {
 		flags := policy.DefaultOptimizationFlags()
 		flags.InActorReplay = true
 		orch, err := New(Config{
-			InferGatewayURL:   upstream.URL,
-			InferMode:         InferModeDirectSync,
+			SyncInferURL:      upstream.URL,
 			ActorPlane:        newRecordingActorPlane(),
 			KVBackend:         KVBackendSessionControl,
 			SessionControlURL: upstream.URL,
@@ -1465,8 +1454,7 @@ func TestRegressions_B1_B2_B3_I4_I5_I6_I7_I9_I10_Nits(t *testing.T) {
 		defer upstream.Close()
 
 		orch, err := New(Config{
-			InferGatewayURL:   upstream.URL,
-			InferMode:         InferModeDirectSync,
+			SyncInferURL:      upstream.URL,
 			ActorPlane:        newRecordingActorPlane(),
 			KVBackend:         KVBackendSessionControl,
 			SessionControlURL: upstream.URL,
@@ -1509,8 +1497,7 @@ func TestRegressions_B1_B2_B3_I4_I5_I6_I7_I9_I10_Nits(t *testing.T) {
 		defer upstream.Close()
 
 		orch, err := New(Config{
-			InferGatewayURL:   upstream.URL,
-			InferMode:         InferModeDirectSync,
+			SyncInferURL:      upstream.URL,
 			ActorPlane:        newRecordingActorPlane(),
 			KVBackend:         KVBackendSessionControl,
 			SessionControlURL: upstream.URL,
@@ -1606,8 +1593,7 @@ func TestRegressions_B1_B2_B3_I4_I5_I6_I7_I9_I10_Nits(t *testing.T) {
 		flags.InActorReplay = true
 		flags.PrewarmMode = protocol.PrewarmModeDemandWake
 		orch, err := New(Config{
-			InferGatewayURL:   upstream.URL,
-			InferMode:         InferModeDirectSync,
+			SyncInferURL:      upstream.URL,
 			RouterPluginURL:   pred.URL,
 			ActorPlane:        actorRec,
 			KVBackend:         KVBackendSessionControl,
@@ -1678,8 +1664,7 @@ func TestRegressions_B1_B2_B3_I4_I5_I6_I7_I9_I10_Nits(t *testing.T) {
 		flags.InActorReplay = true
 		flags.PrewarmMode = protocol.PrewarmModeDemandWake
 		orch, err := New(Config{
-			InferGatewayURL:   upstream.URL,
-			InferMode:         InferModeDirectSync,
+			SyncInferURL:      upstream.URL,
 			RouterPluginURL:   pred.URL,
 			ActorPlane:        actorRec,
 			KVBackend:         KVBackendSessionControl,
@@ -1725,8 +1710,7 @@ func TestRegressions_B1_B2_B3_I4_I5_I6_I7_I9_I10_Nits(t *testing.T) {
 		flags := policy.DefaultOptimizationFlags()
 		flags.InActorReplay = true
 		orch, err := New(Config{
-			InferGatewayURL:   upstream.URL,
-			InferMode:         InferModeDirectSync,
+			SyncInferURL:      upstream.URL,
 			RouterPluginURL:   pred.URL,
 			ActorPlane:        actorRec,
 			KVBackend:         KVBackendSessionControl,
